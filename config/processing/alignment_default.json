@@ -1,0 +1,22 @@
+{
+  "alignment": {
+    "reference_stream": "robot.state",
+    "anchor_stream": "endoscope.main",
+    "target_fps": 30,
+    "clock_fit": "linear",
+    "orientation_interpolation": "slerp",
+    "discrete_signal_policy": "nearest",
+    "max_match_gap_ms": 15,
+    "joint_match": true,
+    "allow_extrapolation": false,
+    "min_coverage": 0.5,
+    "required_robot_signals": [],
+    "manual": {
+      "default_scope": "stereo_group",
+      "allow_individual_stereo_adjustment": false,
+      "preview_window_s": 2.0,
+      "residual_drift_warning_ms": 30,
+      "max_coverage_drop": 0.1
+    }
+  }
+}

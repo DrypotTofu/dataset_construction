@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "vlgp"
+name = "datacollection"
 version = "0.1.0"
-description = "VLGP multi-modal surgical data acquisition, alignment and dataset tooling"
+description = "datacollection: multimodal surgical data acquisition, alignment, annotation and dataset tooling"
 requires-python = ">=3.10"
 dependencies = [
     "numpy",
@@ -13,7 +13,7 @@ dependencies = [
     "scipy",
     "pyyaml",
     "opencv-python",
-    "pyads",
+    "Pillow",
     "pyarrow",
     "PyQt5",
     "matplotlib",
@@ -23,11 +23,24 @@ dependencies = [
     "lerobot==0.4.4",
 ]
 
+[project.optional-dependencies]
+twincat = ["pyads>=3.6.0"]
+
 [project.scripts]
-vlgp-acquire = "vlgp.capture.manual_acquisition:main"
+datacollection-acquire = "interfaces.cli.manual_acquisition:main"
+datacollection = "interfaces.cli.main:main"
+
+[tool.setuptools.package-dir]
+"" = "src"
+_config_build = "tools/packaging"
+
+[tool.setuptools.cmdclass]
+build_py = "_config_build.build_py.BuildPy"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["domain*", "application*", "infrastructure*", "interfaces*", "resources*"]
 
 [tool.setuptools.package-data]
-vlgp = ["py.typed"]
+domain = ["py.typed"]
+"interfaces.web" = ["static/*.html", "static/*.css", "static/*.js", "static/*/*.js"]

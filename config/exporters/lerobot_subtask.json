@@ -1,0 +1,13 @@
+{
+  "dataset": {
+    "format": "lerobot",
+    "format_version": "3.0",
+    "episode_granularity": "subtask",
+    "instruction_level": "subtask",
+    "on_invalid": "reject",
+    "video_codec": "libx264",
+    "chunk_steps": 60,
+    "min_duration_s": 0,
+    "preserve_source_timestamps": true
+  }
+}

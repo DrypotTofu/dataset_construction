@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "version": "0.1",
+  "status": "placeholder",
+  "last_updated": "2026-11-20",
+  "owner": "PM / operator (pending finalization)",
+  "source": "configs/vocabularies/task_hierarchy.yaml (T15)",
+  "levels": [
+    {"id": "task", "label_zh": "任务", "label_en": "task", "required": true, "child": "subtask"},
+    {"id": "subtask", "label_zh": "子任务", "label_en": "subtask", "required": true, "child": null}
+  ],
+  "hierarchy": [
+    {
+      "id": "needle_passing",
+      "label_zh": "触针",
+      "label_en": "needle passing",
+      "subtasks": [
+        {"id": "approach", "label_zh": "靠近", "instructions": ["靠近持针位置"]},
+        {"id": "grasp_needle", "label_zh": "夹持缝针", "instructions": ["夹持缝针"]},
+        {"id": "insert_needle", "label_zh": "进针", "instructions": ["进针"]},
+        {"id": "pull_needle", "label_zh": "出针", "instructions": ["出针"]},
+        {"id": "release_needle", "label_zh": "释放缝针", "instructions": ["释放缝针"]}
+      ]
+    },
+    {
+      "id": "grasping",
+      "label_zh": "抓取",
+      "label_en": "grasping",
+      "subtasks": [
+        {"id": "approach", "label_zh": "靠近", "instructions": ["靠近目标物"]},
+        {"id": "grasp_object", "label_zh": "夹取", "instructions": ["夹取目标物"]},
+        {"id": "lift_object", "label_zh": "提起", "instructions": ["提起目标物"]},
+        {"id": "release_object", "label_zh": "释放", "instructions": ["释放目标物"]}
+      ]
+    },
+    {
+      "id": "suturing",
+      "label_zh": "缝合",
+      "label_en": "suturing",
+      "subtasks": [
+        {"id": "position_needle", "label_zh": "摆位", "instructions": ["调整缝针位置"]},
+        {"id": "pierce_tissue", "label_zh": "穿刺", "instructions": ["穿刺组织"]},
+        {"id": "drive_needle", "label_zh": "过针", "instructions": ["过针"]},
+        {"id": "pull_suture", "label_zh": "拉线", "instructions": ["拉线"]},
+        {"id": "tie_knot", "label_zh": "打结", "instructions": ["打结"]}
+      ]
+    },
+    {
+      "id": "idle",
+      "label_zh": "待机/无操作",
+      "label_en": "idle / no operation",
+      "subtasks": [
+        {"id": "no_operation", "label_zh": "无操作", "instructions": ["无操作", "等待"]}
+      ]
+    }
+  ]
+}

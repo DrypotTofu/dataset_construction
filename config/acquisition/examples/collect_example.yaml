@@ -1,0 +1,253 @@
+# DataCollection acquisition example: TwinCAT + stereo endoscope + two wrist cameras.
+# This file is loadable as written, but device names, IP addresses, PLC symbols,
+# and paths must be checked against the actual acquisition machine before recording.
+# Camera requests below use 30 FPS; the alignment grid is configured independently.
+
+# Root directory under which a new session directory is created.
+# An absolute path is recommended; change it to the desired data drive.
+base_dir: G:\sessions
+
+# Session directory name. Use null to generate a timestamp-based name automatically.
+# An explicit name must be unique and contain only letters, digits, '_', '.', or '-'.
+session_name: null
+
+# Shared session clock: 'host_realtime', 'twincat_master', or 'manual_offset'.
+# host_realtime uses the acquisition PC clock and does not require PLC clock control.
+clock_source: host_realtime
+
+# Fixed offset added to the shared clock, in nanoseconds.
+# Keep 0 unless a measured clock offset must be applied.
+clock_offset_ns: 0
+
+# Offline alignment and dataset defaults saved with the recording.
+processing:
+  # Reference grid frequency in Hz. This is independent of camera capture FPS.
+  alignment_fps: 30
+
+  # Maximum distance for nearest-frame matching, in milliseconds.
+  # Matches outside this window are marked invalid instead of being forced.
+  max_match_gap_ms: 18
+
+  # Number of aligned steps per action chunk; 60 steps at 30 Hz span 2 seconds.
+  chunk_steps: 60
+
+# Enabled acquisition sources. Each list item creates one logical source.
+# Set 'enabled: false' on a source only when that modality should be skipped.
+sources:
+# Robot state captured through Beckhoff TwinCAT ADS.
+- type: twincat
+
+  # Unique internal name for this source.
+  name: robot_pose
+
+  # Topic identifier used in source metadata and legacy output naming.
+  topic_name: robot/pose
+
+  # AMS Net ID of the target PLC; replace it with the PLC's actual AMS address.
+  ams_net_id: 169.254.226.99.1.1
+
+  # AMS port of the PLC runtime; 851 is the usual TwinCAT 3 PLC port.
+  ams_port: 851
+
+  # IPv4 address used by the acquisition PC to reach the PLC.
+  ip_address: 192.168.22.22
+
+  # ADS polling period in milliseconds; 1.0 requests a 1 kHz polling loop.
+  cycle_period_ms: 1.0
+
+  # Primary arm index (1..4), used when output_all_arms is false.
+  selected_arm: 1
+
+  # Sample timestamp axis: 'twincat', 'pc_arrival', or 'pc_cycle'.
+  # 'twincat' derives time from the PLC task CycleCount and CycleTime.
+  timestamp_mode: twincat
+
+  # EMA coefficient for host-to-PLC offset updates with twincat_master clocking.
+  # 0 disables updates; 1 applies each estimate without smoothing.
+  twincat_master_sync_alpha: 0.05
+
+  # Compensate PC arrival-time estimates using half the measured ADS round-trip time.
+  use_rtt_correction: true
+
+  # Save both PC-axis and PLC-axis timestamps in addition to the primary timestamp.
+  output_dual_timestamps: true
+
+  # Number of parallel ADS polling connections; keep 1 unless parallel polling is validated.
+  num_connections: 1
+
+  # true records arms 1..4 into separate files; false records only selected_arm.
+  output_all_arms: true
+
+  # Map each logical robot field to its exact symbol name in the PLC project.
+  symbols:
+    # Joint positions for all four arms; expected shape is [4, 12].
+    joint_angles: Sir_RunRunShaw_Database.Joint_Angles
+
+    # End-effector position in each arm frame; expected shape is [4, 3].
+    armframe_positions: Sir_RunRunShaw_Database.EndEffector_Coordinate_ArmFrame
+
+    # End-effector position in the scope frame; expected shape is [4, 3].
+    scopeframe_positions: Sir_RunRunShaw_Database.EndEffector_Coordinate_ScopeFrame
+
+    # End-effector orientation for all arms; expected shape is [4, 4].
+    orientations: Sir_RunRunShaw_Database.EndEffector_Orientation
+
+    # Instrument type identifier for each arm; expected shape is [4].
+    instrument_types: Sir_RunRunShaw_Database.Instrument_Type
+
+    # Gripper angle for each arm; expected shape is [4].
+    gripper_angle: Sir_RunRunShaw_Database.Gripper_Angle
+
+    # Gripper signal/state for each arm; expected shape is [4].
+    gripper_signal: Sir_RunRunShaw_Database.Gripper_Signal
+
+    # Energy-instrument status for each arm; expected shape is [4].
+    energy_instrument_status: Sir_RunRunShaw_Database.EnergyInstrument_Status
+
+  # Array dimensions of the PLC symbols above; they must match the PLC declarations.
+  # The leading dimension 4 represents the four robot arms.
+  symbol_shapes:
+    joint_angles: [4, 12]
+    armframe_positions: [4, 3]
+    scopeframe_positions: [4, 3]
+    orientations: [4, 4]
+    instrument_types: [4]
+    gripper_angle: [4]
+    gripper_signal: [4]
+    energy_instrument_status: [4]
+
+# Left endoscope channel captured by the HWS SDK in a separate process.
+- type: hws_camera_process
+
+  # Unique source name; keeping it equal to stream_id simplifies inspection.
+  name: endoscope.left
+
+  # Stable, unique stream identifier used for the output directory and metadata.
+  stream_id: endoscope.left
+
+  # Semantic modality used by alignment and dataset generation.
+  role: endoscope
+
+  # Channels with the same stereo_group are adjusted together during manual alignment.
+  stereo_group: endoscope
+
+  # Stereo side identifier; use left for this channel and right for its partner.
+  side: left
+
+  # Logical capture-rig group stored in session metadata.
+  source_group: endoscope_rig
+
+  # Robot arm associated with the endoscope rig (1..4).
+  arm_id: 2
+
+  # HWS device selector reported by the SDK; whitespace is ignored during matching.
+  device_name: HDPro1
+
+  # Requested frame width in pixels. Use 1920 here and on the right channel for 1080p.
+  width: 1280
+
+  # Requested frame height in pixels. Use 1080 here and on the right channel for 1080p.
+  height: 720
+
+  # Requested SDK capture rate in frames per second; verify the achieved rate in metadata.
+  fps: 30
+
+  # Image encoding format; png is lossless and is the validated production setting.
+  image_format: png
+
+  # PNG compression level from 0 to 9; higher levels use more CPU to reduce file size.
+  png_compression: 1
+
+  # Parallel image-writer threads for this camera; tune against measured disk throughput.
+  writer_threads: 6
+
+  # Maximum seconds to wait for device readiness and the first persisted frame/metadata.
+  ready_timeout: 20.0
+
+  # Optional calibrated fixed capture delay in nanoseconds; uncomment only after measurement.
+  # capture_delay_ns: 0
+
+# Right endoscope channel. Keep resolution, FPS, and stereo_group consistent with the left.
+- type: hws_camera_process
+  name: endoscope.right
+  stream_id: endoscope.right
+  role: endoscope
+  stereo_group: endoscope
+  side: right
+  source_group: endoscope_rig
+  arm_id: 2
+
+  # Select the second physical HWS capture device.
+  device_name: HDPro2
+
+  # Use 1920 x 1080 on both endoscope channels for the high-resolution preset.
+  width: 1280
+  height: 720
+  fps: 30
+  image_format: png
+  png_compression: 1
+  writer_threads: 6
+  ready_timeout: 20.0
+  # capture_delay_ns: 0
+
+# Wrist camera attached to arm 1, captured by the Hikrobot MVS SDK.
+- type: mvs_camera_process
+  name: wrist.arm_1
+  stream_id: wrist.arm_1
+  role: wrist
+
+  # Robot arm associated with this wrist camera (1..4).
+  arm_id: 1
+
+  # Independent wrist-camera group; unlike the stereo pair, it is adjusted separately.
+  source_group: wrist_arm_1
+
+  # Static IPv4 address of the camera on the dedicated GigE interface.
+  ip_address: 169.254.94.1
+
+  # Requested image dimensions in pixels; the camera must support this mode.
+  width: 1280
+  height: 720
+
+  # Requested MVS AcquisitionFrameRate; actual timing is verified from device timestamps.
+  fps: 30
+
+  # Timestamp source: exposure_end is production mode; device_frame is for diagnostics.
+  timestamp_policy: exposure_end
+
+  # Lossless image encoding for dataset generation.
+  image_format: png
+
+  # Parallel PNG writers for this camera; increase only when storage testing justifies it.
+  writer_threads: 4
+
+  # Maximum seconds allowed for camera startup and initial data persistence.
+  ready_timeout: 20.0
+
+  # Optional SDK path override; normally auto-discovered from the MVS installation.
+  # sdk_path: D:/ProgramFiles/MVS/Development/Samples/Python/MvImport
+
+  # Optional GigE packet delay in device ticks; leave unset unless link testing requires it.
+  # packet_delay_ticks: 0
+
+# Wrist camera attached to arm 3; use its own stream ID, IP address, and source group.
+- type: mvs_camera_process
+  name: wrist.arm_3
+  stream_id: wrist.arm_3
+  role: wrist
+  arm_id: 3
+  source_group: wrist_arm_3
+
+  # Static IPv4 address of the second wrist camera.
+  ip_address: 169.254.25.1
+
+  # Keep both wrist cameras at the same validated capture settings unless required otherwise.
+  width: 1280
+  height: 720
+  fps: 30
+  timestamp_policy: exposure_end
+  image_format: png
+  writer_threads: 4
+  ready_timeout: 20.0
+  # sdk_path: D:/ProgramFiles/MVS/Development/Samples/Python/MvImport
+  # packet_delay_ticks: 0

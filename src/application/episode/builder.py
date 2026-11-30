@@ -1,0 +1,435 @@
+"""Episode builder: alignment rows + annotations -> :class:`EpisodeIR`.
+
+Execution plan section 10.  The builder owns the mapping policy:
+
+* ``episode_granularity=task``    -> one episode over the annotated session;
+* ``episode_granularity=subtask`` -> one episode per annotated segment;
+* ``instruction_level`` decides whether the episode instruction is the task or
+  the subtask instruction.  Exporters never guess this.
+
+Invalid samples are handled by the explicit ``on_invalid`` policy:
+``reject`` (default) skips the episode, ``quarantine`` drops invalid rows, and
+``keep_with_mask`` keeps them with ``valid=False``.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable
+
+from domain.alignment.columns import stream_column_key
+from domain.constants import ARMS, ACTION_DIM
+from domain.annotations import AnnotationDocument, SegmentAnnotation
+from domain.episode import EpisodeSpec
+from domain.robot_signals import robot_signal_errors
+from domain.timeline import NS_PER_S, TimeRange, parse_ns
+from domain.episode_ir import EpisodeIR, FrameRef, SampleIR, SignalSpec
+from domain.state_action import (
+    ACTION_NAMES,
+    STATE_NAMES,
+    StateActionError,
+    active_mask,
+    row_action,
+    row_state,
+)
+
+
+class EpisodeBuildError(ValueError):
+    """The rows/annotations cannot produce a valid episode."""
+
+
+@dataclass
+class BuildResult:
+    episodes: list[EpisodeIR] = field(default_factory=list)
+    skipped: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'episodes': [{'episode_id': e.episode_id,
+                          'n_samples': e.n_samples,
+                          'start_ns': e.start_ns,
+                          'end_ns': e.end_ns,
+                          'instruction': e.instruction,
+                          'subtask_id': e.subtask_id}
+                         for e in self.episodes],
+            'skipped': self.skipped,
+            'warnings': self.warnings,
+        }
+
+
+def _is_valid(row: dict[str, Any]) -> bool:
+    value = row.get('valid')
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ('true', '1', 'yes')
+
+
+def _flags(row: dict[str, Any]) -> tuple[str, ...]:
+    raw = row.get('quality_flags') or ''
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(f) for f in raw)
+    return tuple(f for f in str(raw).split(';') if f)
+
+
+_key = stream_column_key
+
+
+class EpisodeBuilder:
+    """Turn one alignment revision + annotation document into episodes."""
+
+    def __init__(self, spec: EpisodeSpec, *, config_hash: str = '',
+                 code_version: str = '',
+                 camera_streams: Iterable[str] | None = None,
+                 required_robot_signals: Iterable[str] = (),
+                 robot_stream_id: str = 'robot.state'):
+        self.spec = spec
+        self.config_hash = config_hash
+        self.code_version = code_version
+        self.camera_streams = list(spec.camera_streams if camera_streams is None else camera_streams)
+        self.required_robot_signals = tuple(required_robot_signals)
+        self.robot_timestamp_column = f'{_key(robot_stream_id)}.source_timestamp_ns'
+
+    # -- public API -------------------------------------------------------
+    def build(self, rows: list[dict[str, Any]], *,
+              session_id: str,
+              document: AnnotationDocument,
+              alignment_revision: int = 0,
+              reference_timeline_id: str = 'robot-reference-v1',
+              grid_step_ns: int | None = None,
+              allow_unapproved: bool = False,
+              allow_empty: bool = False) -> BuildResult:
+        result = BuildResult()
+        require_buildable_review(document, allow_unapproved=allow_unapproved)
+        if document.reference_timeline_id != reference_timeline_id:
+            raise EpisodeBuildError('annotation and alignment reference timelines differ')
+        problems = document.validate()
+        if problems:
+            raise EpisodeBuildError('; '.join(problems))
+        if not rows:
+            raise EpisodeBuildError('no alignment rows')
+        if document.task is None:
+            raise EpisodeBuildError(
+                'annotation document has no session task; export requires it')
+        rows = sorted(rows, key=lambda r: int(r['timeline_timestamp_ns']))
+        step = grid_step_ns or _median_step(rows)
+        if self.spec.episode_granularity == 'subtask' and not document.segments:
+            raise EpisodeBuildError('subtask granularity requires annotated segments')
+        if document.segments:
+            intervals = self._intervals(document)
+        else:
+            intervals = [(TimeRange(
+                int(rows[0]['timeline_timestamp_ns']),
+                int(rows[-1]['timeline_timestamp_ns']) + step), None)]
+        if not intervals:
+            raise EpisodeBuildError('no annotated interval to build')
+
+        retained = []
+        for interval, segment in intervals:
+            parts = self.retained_ranges(interval, document)
+            if not parts:
+                result.skipped.append({'interval': interval.to_dict(),
+                                       'reason': 'outside retained session ranges'})
+            retained.extend((part, segment) for part in parts)
+
+        task_range = document.trim or intervals[0][0]
+        has_middle_cut = any(task_range.start_ns < cut.start_ns and cut.end_ns < task_range.end_ns
+                             for cut in document.excluded_ranges)
+        for interval, segment in retained:
+            selected = [r for r in rows
+                        if interval.start_ns <= int(r['timeline_timestamp_ns'])
+                        < interval.end_ns]
+            if not selected:
+                result.skipped.append({
+                    'interval': interval.to_dict(),
+                    'reason': 'no alignment rows in interval'})
+                continue
+            blocks = (self._valid_blocks(selected, step)
+                      if self.spec.on_invalid == 'quarantine' else [selected])
+            for block in blocks:
+                try:
+                    episode = self._build_one(
+                        block, session_id=session_id, document=document,
+                        segment=segment,
+                        alignment_revision=alignment_revision,
+                        reference_timeline_id=reference_timeline_id,
+                        grid_step_ns=step, interval=interval,
+                        is_complete_task=(segment is None and len(retained) == 1
+                                          and len(block) == len(selected)
+                                          and not has_middle_cut))
+                except EpisodeBuildError as exc:
+                    result.skipped.append({
+                        'interval': {'start_ns': int(block[0]['timeline_timestamp_ns']),
+                                     'end_ns': min(int(block[-1]['timeline_timestamp_ns']) + step,
+                                                   interval.end_ns)},
+                        'subtask_id': segment.subtask_id if segment else None,
+                        'reason': str(exc)})
+                    continue
+                result.episodes.append(episode)
+            if not blocks:
+                result.skipped.append({'interval': interval.to_dict(),
+                                       'reason': 'no valid rows in interval'})
+
+        if not result.episodes and not allow_empty:
+            raise EpisodeBuildError(
+                'no episode could be built; skipped: ' + str(result.skipped))
+        if not result.episodes:
+            result.warnings.append('no episodes')
+        return result
+
+    def _valid_blocks(self, rows: list[dict[str, Any]], step: int) -> list[list[dict[str, Any]]]:
+        blocks = []
+        block = []
+        for row in rows:
+            if not _is_valid(row) or any(robot_signal_errors(
+                    row, prefix=f'arm{arm}_', additional=self.required_robot_signals) for arm in ARMS):
+                if block:
+                    blocks.append(block)
+                    block = []
+                continue
+            if block and int(row['timeline_timestamp_ns']) - int(block[-1]['timeline_timestamp_ns']) > step * 1.5:
+                blocks.append(block)
+                block = []
+            block.append(row)
+        if block:
+            blocks.append(block)
+        return blocks
+
+    # -- interval policy --------------------------------------------------
+    @staticmethod
+    def retained_ranges(interval: TimeRange, document: AnnotationDocument) -> list[TimeRange]:
+        return document.retained_ranges(interval)
+
+    def _intervals(self, document: AnnotationDocument
+                   ) -> list[tuple[TimeRange, SegmentAnnotation | None]]:
+        if self.spec.episode_granularity == 'subtask':
+            return [(seg.time_range, seg) for seg in document.segments]
+        if document.trim is not None:
+            return [(document.trim, None)]
+        start = min(seg.start_ns for seg in document.segments)
+        end = max(seg.end_ns for seg in document.segments)
+        return [(TimeRange(start, end), None)]
+
+    # -- one episode ------------------------------------------------------
+    def _build_one(self, rows: list[dict[str, Any]], *,
+                   session_id: str, document: AnnotationDocument,
+                   segment: SegmentAnnotation | None,
+                   alignment_revision: int,
+                   reference_timeline_id: str,
+                   grid_step_ns: int, interval: TimeRange, is_complete_task: bool) -> EpisodeIR:
+        policy = self.spec.on_invalid
+        row_issues = []
+        robot_issues = []
+        for row in rows:
+            fields = [field for arm in ARMS for field in robot_signal_errors(
+                row, prefix=f'arm{arm}_', additional=self.required_robot_signals)]
+            robot_issues.append(fields)
+            issues = list(_flags(row))
+            if not _is_valid(row) and not issues:
+                issues.append('invalid_alignment_row')
+            row_issues.append((*issues, *fields) if fields or not _is_valid(row) else ())
+        invalid_rows = [{'timestamp_ns': int(row['timeline_timestamp_ns']),
+                         'fields': list(issues)}
+                        for row, issues in zip(rows, row_issues) if issues]
+        if invalid_rows and policy == 'reject':
+            raise EpisodeBuildError(
+                f'{len(invalid_rows)} invalid row(s) in interval '
+                f'(on_invalid=reject): {invalid_rows[:10]}')
+
+        chunk_steps = int(self.spec.chunk_steps)
+        if len(rows) < chunk_steps + 1:
+            raise EpisodeBuildError(
+                f'only {len(rows)} rows; need {chunk_steps + 1} for '
+                f'{chunk_steps}-step chunks')
+        if document.vocabulary_lock and any(
+                abs(int(b['timeline_timestamp_ns']) - int(a['timeline_timestamp_ns'])
+                    - NS_PER_S / self.spec.fps) > 1
+                for a, b in zip(rows, rows[1:])):
+            raise EpisodeBuildError('alignment rows are not a contiguous output grid')
+
+        samples: list[SampleIR] = []
+        dropped_windows = 0
+        for i in range(len(rows) - chunk_steps):
+            local = rows[i:i + chunk_steps + 1]
+            issues = tuple(dict.fromkeys(
+                issue for row in row_issues[i:i + chunk_steps + 1] for issue in row))
+            if issues and policy == 'quarantine':
+                dropped_windows += 1
+                continue
+            bad_robot = robot_issues[i:i + chunk_steps + 1]
+            try:
+                chunk = tuple((float('nan'),) * ACTION_DIM
+                              if bad_robot[j] or bad_robot[j + 1]
+                              else row_action(local[j], local[j + 1])
+                              for j in range(chunk_steps))
+                state = ((float('nan'),) * len(STATE_NAMES)
+                         if bad_robot[0] else row_state(local[0]))
+            except StateActionError as exc:
+                raise EpisodeBuildError(f'row {i}: {exc}') from exc
+            mask = active_mask(chunk)
+            robot_timestamp = local[0].get(self.robot_timestamp_column)
+            samples.append(SampleIR(
+                index=len(samples),
+                timeline_timestamp_ns=int(local[0]['timeline_timestamp_ns']),
+                state=state,
+                action=chunk[0],
+                chunk=chunk,
+                active_mask=mask,
+                valid=not issues,
+                quality_flags=issues or _flags(local[0]),
+                frames=self._frames(local[0]),
+                instrument_type=_instrument_type(local[0]),
+                robot_source_timestamp_ns=int(robot_timestamp) if robot_timestamp not in (None, '') else None,
+            ))
+
+        if not samples:
+            raise EpisodeBuildError('no sample survived chunk construction')
+        start_ns = int(rows[0]['timeline_timestamp_ns'])
+        end_ns = min(int(rows[-1]['timeline_timestamp_ns']) + grid_step_ns, interval.end_ns)
+        duration = samples[-1].timeline_timestamp_ns - samples[0].timeline_timestamp_ns
+        if duration < self.spec.min_duration_ns:
+            raise EpisodeBuildError(
+                f'duration {duration} ns < min_duration_ns '
+                f'{self.spec.min_duration_ns}')
+        if self.spec.max_duration_ns is not None \
+                and duration > self.spec.max_duration_ns:
+            raise EpisodeBuildError(
+                f'duration {duration} ns > max_duration_ns '
+                f'{self.spec.max_duration_ns}')
+
+        subtask_id = segment.subtask_id if segment else document.task.task_id
+        if self.spec.instruction_level == 'subtask' and segment is not None:
+            instruction = segment.instruction
+            instruction_id = segment.instruction_id
+        else:
+            instruction = document.task.instruction
+            instruction_id = document.task.instruction_id
+        task_id = document.task.task_id
+        seconds, ns = divmod(start_ns, NS_PER_S)
+        episode_id = f'{session_id}__{subtask_id or "task"}__{seconds:06d}s{ns:09d}'
+
+        metadata: dict[str, Any] = {
+            'source_session': session_id,
+            'policy': self.spec.to_dict(),
+            'tail_dropped_rows': chunk_steps,
+            'invalid_samples': sum(1 for s in samples if not s.valid),
+            'invalid_rows': invalid_rows,
+            'quarantined_windows': dropped_windows,
+            'review_status': document.status,
+            'active_ratio': (sum(any(s.active_mask) for s in samples)
+                             / len(samples)),
+            'parent_session_id': session_id,
+            'parent_task_id': task_id,
+            'subtask_id': subtask_id,
+            'segments': ([{**s.to_dict(), **overlap.to_dict()} for s in document.segments
+                          if (overlap := s.time_range.intersection(TimeRange(start_ns, end_ns)))]
+                         if self.spec.include_subtask_metadata else []),
+            'row_range': [int(row.get('grid_row', row.get('anchor_frame_idx', 0)))
+                          for row in (rows[0], rows[-1])],
+        }
+        if segment is not None:
+            metadata['segment'] = segment.to_dict()
+        if document.initial_state or document.events or document.outcome != 'unknown' or document.notes:
+            metadata['demonstration'] = {
+                'initial_state': document.initial_state,
+                'outcome': document.outcome,
+                'notes': document.notes,
+                'events': [dict(event) for event in document.events
+                           if start_ns <= event['timestamp_ns'] < end_ns],
+            }
+        quality = {
+            'valid_samples': sum(1 for s in samples if s.valid),
+            'invalid_samples': metadata['invalid_samples'],
+            'n_samples': len(samples),
+        }
+        return EpisodeIR(
+            episode_id=episode_id,
+            session_id=session_id,
+            task_id=task_id,
+            instruction_id=instruction_id,
+            instruction=instruction,
+            start_ns=start_ns,
+            end_ns=end_ns,
+            reference_timeline_id=reference_timeline_id,
+            alignment_revision=alignment_revision,
+            annotation_revision=document.revision,
+            parent_session_id=session_id,
+            parent_task_id=task_id,
+            subtask_id=subtask_id,
+            config_hash=self.config_hash,
+            code_version=self.code_version,
+            spec=self.spec,
+            samples=samples,
+            state_spec=SignalSpec(name='observation.state', names=STATE_NAMES,
+                                  dtype='float32', units=(('mm',) * 3
+                                  + ('quat',) * 4 + ('deg',)) * len(ARMS),
+                                  frame='base'),
+            action_spec=SignalSpec(name='action', names=ACTION_NAMES,
+                                   dtype='float32',
+                                   units=(('mm',) * 3 + ('6d',) * 6 + ('norm',)) * len(ARMS),
+                                   frame='scope'),
+            metadata=metadata,
+            quality=quality,
+            is_complete_task=is_complete_task and not dropped_windows,
+            vocabulary_lock=dict(document.vocabulary_lock),
+        )
+
+    def _frames(self, row: dict[str, Any]) -> dict[str, FrameRef]:
+        frames: dict[str, FrameRef] = {}
+        for stream_id in self.camera_streams:
+            key = _key(stream_id)
+            filename = row.get(f'{key}.filename')
+            sample_id = row.get(f'{key}.source_sample_id')
+            if not filename or sample_id in (None, ''):
+                continue
+            source_ts = row.get(f'{key}.source_timestamp_ns')
+            frames[stream_id] = FrameRef(
+                stream_id=stream_id,
+                source_sample_id=str(sample_id),
+                filename=str(filename),
+                source_timestamp_ns=parse_ns(source_ts or 0),
+                reference_timestamp_ns=parse_ns(row.get(f'{key}.aligned_timestamp_ns')
+                                               or row['timeline_timestamp_ns']),
+                timestamp_kind=str(row.get(f'{key}.timestamp_kind') or ''),
+            )
+        return frames
+
+
+def _median_step(rows: list[dict[str, Any]]) -> int:
+    import statistics
+    ts = [int(r['timeline_timestamp_ns']) for r in rows]
+    deltas = [b - a for a, b in zip(ts, ts[1:]) if b > a]
+    return int(statistics.median(deltas)) if deltas else int(33_333_333)
+
+
+def _instrument_type(row: dict[str, Any]) -> tuple[int, ...] | None:
+    values = []
+    for arm in ARMS:
+        try:
+            value = float(row[f'arm{arm}_instrument_type'])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not math.isfinite(value) or not value.is_integer() or not -(2**63) <= value < 2**63:
+            return None
+        values.append(int(value))
+    return tuple(values)
+
+
+def require_buildable_review(document: AnnotationDocument, *,
+                             allow_unapproved: bool = False) -> None:
+    if document.status == 'rejected' or (
+            document.status != 'approved' and not allow_unapproved):
+        raise EpisodeBuildError(f'review status {document.status!r} is not eligible')
+    if (document.migrated_from or {}).get('trim_unmapped') and document.trim is None:
+        raise EpisodeBuildError('legacy trim is unresolved')
+
+
+def load_grid_rows(path: str | Path) -> list[dict[str, Any]]:
+    """Read a revision ``grid.csv`` preserving numeric column types."""
+    import csv
+    from pathlib import Path as _Path
+
+    p = _Path(path)
+    with open(p, encoding='utf-8-sig', newline='') as fh:
+        return list(csv.DictReader(fh))

@@ -1,1 +1,0 @@
-﻿"""VLGP capture tools."""

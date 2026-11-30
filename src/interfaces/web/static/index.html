@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>datacollection · 手术机器人多模态数据平台</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar">
+      <h2>会话</h2>
+      <div id="root-bar">
+        <div class="root-line">
+          <span id="root-current" title="">未读取数据目录…</span>
+          <button id="btn-acq" title="相机绑定与数据采集">采集</button>
+          <button id="btn-root" title="切换数据目录（其他磁盘 / 外置盘）">数据目录</button>
+        </div>
+        <div id="root-disk" class="sub"></div>
+      </div>
+      <ul id="session-list"></ul>
+    </aside>
+    <main id="main">
+      <header id="info">
+        <span id="session-name">未选择会话</span>
+        <span id="row-info"></span>
+        <span id="status-label" hidden></span>
+        <span id="session-health" class="session-health" hidden></span>
+        <span id="global-job" class="pipe-badge global-job" hidden></span>
+      </header>
+      <div id="align-status"></div>
+      <div id="align-progress" hidden><div id="align-progress-fill"></div></div>
+      <div id="camera-selector" aria-label="主视频画面选择">
+        <span class="camera-selector-title">显示画面</span>
+        <div id="camera-options"></div>
+        <span class="camera-preview-spec">预览 1280×720</span>
+      </div>
+      <section id="views">
+        <canvas id="cam-2" class="cam" width="1280" height="720" aria-label="左目内窥镜"></canvas>
+        <canvas id="cam-4" class="cam" width="1280" height="720" hidden aria-label="右目内窥镜"></canvas>
+        <canvas id="cam-1" class="cam" width="1280" height="720" aria-label="Arm1 腕部相机"></canvas>
+        <canvas id="cam-3" class="cam" width="1280" height="720" aria-label="Arm3 腕部相机"></canvas>
+        <div id="camera-empty" hidden>未选择画面，请在上方勾选需要查看的视频。</div>
+        <div id="preload-bar" hidden>
+          <div id="preload-track" class="preload-track" role="progressbar" aria-label="整段预加载进度"
+               aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="preload-fill"></div></div>
+          <span id="preload-text"></span>
+        </div>
+      </section>
+      <div id="curve-bar" hidden>
+        <span class="curve-title">关节角：</span>
+        <button class="curve-btn" data-arm="all">全部</button>
+        <button class="curve-btn active" data-arm="1">arm1</button>
+        <button class="curve-btn" data-arm="2">arm2</button>
+        <button class="curve-btn" data-arm="3">arm3</button>
+        <button class="curve-btn" data-arm="4">arm4</button>
+        <span class="curve-hint">悬停读数 · 点击或拖动定位</span>
+      </div>
+      <div id="motion-wrap">
+        <canvas id="motion" width="960" height="200" aria-label="可交互关节角曲线"></canvas>
+        <div id="motion-tooltip" class="chart-tooltip" hidden></div>
+      </div>
+      <section id="robot-panel">
+        <div id="arm-tabs"></div>
+        <div id="arm-status"></div>
+      </section>
+      <section id="dataset-workbench" aria-label="数据集工作台">
+        <nav class="workbench-steps" aria-label="产出阶段">
+          <button type="button" data-stage="alignment">时间对齐</button>
+          <button type="button" data-stage="cleaning" disabled>视频清洗</button>
+          <button type="button" data-stage="annotations" disabled>任务标注</button>
+          <button type="button" data-stage="quality" disabled>质量验收</button>
+          <button type="button" data-stage="export" disabled>生成数据集</button>
+          <span id="workbench-dirty" role="status"></span>
+        </nav>
+        <div id="workbench-body"></div>
+        <p id="workbench-message" role="status"></p>
+        <div id="workbench-job"></div>
+      </section>
+      <section id="transport">
+        <div id="timeline" class="no-data">
+          <canvas id="time-ruler" width="960" height="20"></canvas>
+          <div id="track-shell">
+            <div id="track-label">视频<small>30 Hz</small></div>
+            <div id="track-content">
+              <div id="track-clip"><span id="clip-title">未选择会话</span></div>
+              <div id="track-segments"></div>
+              <div id="trim-region"></div>
+              <div id="playhead"></div>
+            </div>
+          </div>
+          <div id="timeline-tooltip" hidden></div>
+          <input type="range" id="slider" min="0" max="0" value="0"
+                 aria-label="视频时间轴，点击或拖动定位">
+        </div>
+        <div class="buttons">
+          <button id="btn-in" hidden disabled>IN</button>
+          <button id="btn-out" hidden disabled>OUT</button>
+          <button id="btn-prev" class="tbtn" aria-label="上一帧" title="上一帧 ( ← )"></button>
+          <button id="btn-play" class="tbtn play" aria-label="播放" title="播放 / 暂停 ( 空格 )"></button>
+          <button id="btn-next" class="tbtn" aria-label="下一帧" title="下一帧 ( → )"></button>
+          <select id="speed" title="播放速度">
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1x</option>
+            <option value="2">2x</option>
+            <option value="4">4x</option>
+          </select>
+          <span id="time-info"></span>
+          <span id="trim-info" hidden></span>
+          <select id="status" hidden disabled>
+            <option value="pending">pending</option>
+            <option value="approved">approved</option>
+            <option value="rejected">rejected</option>
+          </select>
+          <button id="btn-save" hidden disabled>保存</button>
+          <button id="btn-pipe" hidden disabled></button>
+          <span id="pipe-badge" class="pipe-badge" hidden></span>
+          <button id="btn-next-session" hidden disabled></button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="pipe-dialog" hidden>
+    <div class="dialog-box wide">
+      <div class="dialog-head">
+        <span>流水线</span>
+        <span id="pipe-session" class="acq-state"></span>
+        <button id="pipe-close" class="dialog-x" title="关闭 (Esc)">×</button>
+      </div>
+      <div class="dialog-body">
+        <div class="acq-block">
+          <div class="acq-head">
+            <span id="pipe-status">未运行</span>
+            <button id="btn-pipe-log" class="mini" title="查看运行日志">日志</button>
+          </div>
+          <div class="pipe-buttons">
+            <button id="btn-verify" disabled>验证对齐</button>
+            <button id="btn-build" disabled>构建数据集</button>
+            <button id="btn-video" disabled>导出视频</button>
+            <button id="btn-meta" disabled>写入元数据</button>
+          </div>
+          <div class="sub dialog-note">
+            顺序一般为：保存评审（IN/OUT + 状态）→ 验证对齐 → 构建数据集 → 导出视频；
+            写入元数据可在保存后随时做。运行日志在任务结束时自动展开。
+          </div>
+        </div>
+        <pre id="pipe-log" hidden></pre>
+        <div id="meta-form" hidden>
+          <div class="meta-grid">
+            <label>任务指令（英文）
+              <input id="meta-task-instruction" placeholder="grasp the needle">
+            </label>
+            <label>任务类型
+              <select id="meta-task-type">
+                <option>needle_touching</option>
+                <option>needle_grasping</option>
+                <option>autonomous_suturing</option>
+                <option>endoscope_adjust</option>
+                <option>calibration</option>
+                <option selected>other</option>
+              </select>
+            </label>
+            <label>操作员 <input id="meta-operator"></label>
+            <label>器械/模型 id <input id="meta-organ-model"></label>
+            <label>标定 id (T7) <input id="meta-calibration"></label>
+            <label>备注 <input id="meta-notes"></label>
+            <label>器械分配 <input id="meta-instruments" placeholder="arm_1=圆头抓取钳,arm_3=持针钳"></label>
+          </div>
+          <div class="meta-actions">
+            <button id="meta-save">保存</button>
+            <button id="meta-cancel">取消</button>
+          </div>
+        </div>
+      </div>
+      <div class="dialog-foot">
+        <span id="pipe-msg" class="dialog-msg"></span>
+      </div>
+    </div>
+  </div>
+
+  <div id="root-dialog" hidden>
+    <div class="dialog-box">
+      <div class="dialog-head">
+        <span>选择数据目录</span>
+        <button id="root-close" class="dialog-x" title="关闭 (Esc)">×</button>
+      </div>
+      <div class="dialog-body">
+        <div class="dialog-row">
+          <input id="root-path-input" spellcheck="false" aria-label="数据目录路径"
+                 placeholder="例如 D:\datacollection_sessions 或 E:\data\sessions">
+          <button id="root-go">前往</button>
+          <button id="root-up" title="上一级">上级</button>
+        </div>
+        <div class="chip-block">
+          <span class="chip-label">磁盘</span>
+          <div id="root-drives" class="chips"></div>
+        </div>
+        <div class="chip-block">
+          <span class="chip-label">最近</span>
+          <div id="root-recent" class="chips"></div>
+        </div>
+        <div id="root-browse-stat" class="browse-stat"></div>
+        <ul id="root-entries" class="entries"></ul>
+        <div class="sub dialog-note">
+          提示：预览缓存保存在 <code>var/cache/web_preview</code>
+          （约占 0.9 GB/10 分钟三机位会话，可随时删除），流水线日志写在
+          <code>var/logs/jobs</code>。
+        </div>
+        <div class="acq-block">
+          <div class="acq-head">采集输出目录（新会话写入位置）</div>
+          <div class="dialog-row">
+            <input id="acq-dir-input" spellcheck="false" aria-label="采集输出目录路径"
+                   placeholder="例如 E:\datacollection_sessions">
+            <button id="acq-use-root" title="与当前浏览的目录一致">同数据目录</button>
+            <button id="acq-save">保存</button>
+          </div>
+          <div id="acq-hint" class="sub"></div>
+        </div>
+        <div class="acq-block">
+          <div class="acq-head">回收站（删除的会话可从这里恢复或彻底清空）</div>
+          <div class="dialog-row">
+            <span id="trash-stat" class="sub">尚未扫描</span>
+            <button id="trash-scan">扫描</button>
+            <button id="trash-empty" disabled>清空回收站</button>
+          </div>
+          <ul id="trash-list" class="entries"></ul>
+        </div>
+        <div class="acq-block">
+          <div class="acq-head">预览缓存（每个 10 分钟 3 机位会话约 0.9 GB）</div>
+          <div class="dialog-row">
+            <span id="cache-stat" class="sub">尚未扫描</span>
+            <button id="cache-scan">扫描</button>
+            <button id="cache-clean" disabled>删除失效缓存</button>
+          </div>
+          <div id="cache-hint" class="sub"></div>
+        </div>
+      </div>
+      <div class="dialog-foot">
+        <span id="root-dialog-msg" class="dialog-msg"></span>
+        <button id="root-reveal" title="用系统资源管理器打开当前目录">打开资源管理器</button>
+        <label class="chk" title="同时把采集输出目录改成这个目录">
+          <input type="checkbox" id="root-sync-acq"> 同步采集输出目录
+        </label>
+        <button id="root-use" class="primary">使用此目录</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="acq-dialog" hidden>
+    <div class="dialog-box wide">
+      <div class="dialog-head">
+        <span>数据采集</span>
+        <span id="acq-state" class="acq-state">空闲</span>
+        <button id="acq-close" class="dialog-x" title="关闭 (Esc)">×</button>
+      </div>
+      <div class="dialog-body">
+        <div class="acq-block">
+          <div class="dialog-row">
+            <label for="acq-name">会话名</label>
+            <input id="acq-name" spellcheck="false" placeholder="自动命名">
+          </div>
+          <div id="acq-target" class="sub"></div>
+          <div id="acq-name-error" class="err" role="status" hidden></div>
+        </div>
+
+        <div class="acq-block">
+          <div class="acq-head">
+            采集设备
+            <button id="acq-preview-all" class="mini">查看相机画面</button>
+            <button id="acq-preflight" class="mini" hidden>重新检查设备</button>
+          </div>
+          <ul id="acq-checks" class="checks" aria-live="polite"></ul>
+          <div id="acq-preview-grid" class="acq-preview-grid" hidden></div>
+          <details class="acq-debug">
+            <summary>设备调试</summary>
+            <div class="dialog-row">
+              <label for="acq-config">采集配置</label>
+              <select id="acq-config"></select>
+              <button id="acq-scan" class="mini">扫描相机</button>
+            </div>
+            <div id="acq-scan-result" class="sub"></div>
+            <table id="acq-bind-table" class="bind-table"></table>
+          </details>
+        </div>
+
+        <div class="acq-block">
+          <div class="acq-head">
+            <label class="chk">磁盘预留
+              <input id="acq-reserve" type="number" min="1" max="240" value="2" required
+                     class="num"> 分钟
+            </label>
+            <span id="acq-disk" role="status"></span>
+            <button id="acq-disk-retry" class="mini" hidden>刷新磁盘</button>
+          </div>
+        </div>
+
+        <div class="acq-block">
+          <div class="acq-head">
+            录制
+            <button id="acq-start" class="mini primary" disabled>开始录制</button>
+            <button id="acq-stop" class="mini" disabled>停止并保存</button>
+            <button id="acq-kill" class="mini danger" disabled
+                    title="强制结束：数据尾部可能不完整">强制结束</button>
+            <button id="acq-log-btn" class="mini">日志</button>
+          </div>
+          <div id="acq-live" class="sub">未开始</div>
+          <div id="acq-warn" class="acq-warn" hidden></div>
+          <pre id="acq-log" hidden></pre>
+        </div>
+      </div>
+      <div class="dialog-foot">
+        <span id="acq-msg" class="dialog-msg" role="status"></span>
+      </div>
+    </div>
+  </div>
+  <div id="toast" hidden></div>
+  <script src="core/events.js"></script>
+  <script src="core/request-gate.js"></script>
+  <script src="core/draft-guard.js"></script>
+  <script src="core/session-store.js"></script>
+  <script src="core/job-store.js"></script>
+  <script src="app.js"></script>
+  <script src="workbench/fragments.js"></script>
+  <script src="workbench/index.js"></script>
+</body>
+</html>

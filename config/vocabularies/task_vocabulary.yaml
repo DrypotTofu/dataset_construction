@@ -1,0 +1,25 @@
+schema_version: 2
+vocabulary_id: surgical_basic
+version: 1.1.0
+status: finalized
+last_updated: "2026-11-25"
+owner: "Task and annotation owners"
+language: en
+allow_custom_instruction: false
+tasks:
+  - id: suturing
+    label_en: Suturing
+    instructions:
+      - id: complete_task
+        text: Perform the suturing task.
+    subtasks:
+      - id: position_needle
+        label_en: Position Needle
+        instructions:
+          - id: default
+            text: Position the needle for suturing.
+      - id: tie_knot
+        label_en: Tie Knot
+        instructions:
+          - id: default
+            text: Tie a knot to secure the suture.

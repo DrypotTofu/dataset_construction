@@ -1,0 +1,30 @@
+schema_version: 2
+vocabulary_id: needle_passing
+version: 1.0.0
+status: finalized
+last_updated: "2026-11-25"
+owner: "Task and annotation owners"
+language: en
+allow_custom_instruction: false
+tasks:
+  - id: needle_passing
+    label_en: Needle Passing
+    instructions:
+      - id: complete_task
+        text: Pass the needle between the robot arms.
+    subtasks:
+      - id: grasp_needle
+        label_en: Grasp Needle
+        instructions:
+          - id: default
+            text: Grasp the needle securely with the gripper.
+      - id: transfer_needle
+        label_en: Transfer Needle
+        instructions:
+          - id: default
+            text: Transfer the needle to the receiving robot arm.
+      - id: release_needle
+        label_en: Release Needle
+        instructions:
+          - id: default
+            text: Release the needle after the receiving arm has secured it.

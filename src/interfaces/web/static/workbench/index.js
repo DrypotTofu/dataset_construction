@@ -1,0 +1,1329 @@
+(() => {
+  'use strict';
+
+  const app = window.datacollection;
+  const el = (tag, text, className) => {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  };
+  const body = document.getElementById('workbench-body');
+  const notice = document.getElementById('workbench-message');
+  const steps = [...document.querySelectorAll('[data-stage]')];
+  const jobPanel = document.getElementById('workbench-job');
+  const managedJobs = ['alignment-auto', 'adjust-apply', 'episode-quality', 'dataset-generate'];
+  const names = {
+    unreviewed: '未验收',
+    passed: '已通过',
+    rework: '返工',
+    excluded: '排除',
+    stale: '需要重新验收',
+  };
+  let model,
+    playEnd = null;
+
+  function message(text) {
+    notice.textContent = text;
+  }
+
+  function button(text, action, disabled = false) {
+    const node = el('button', text);
+    node.type = 'button';
+    node.disabled = disabled;
+    node.onclick = async () => {
+      const current = model;
+      try {
+        await action();
+      } catch (error) {
+        if (model === current) message(error.message);
+      }
+    };
+    return node;
+  }
+
+  function actions(...items) {
+    const section = el('div', undefined, 'workbench-actions');
+    section.append(...items);
+    return section;
+  }
+
+  function label(text, node) {
+    const control = el('label', text + ' ');
+    control.append(node);
+    return control;
+  }
+
+  function select(choices, value, placeholder, update) {
+    const node = el('select');
+    if (placeholder) {
+      const option = new Option(placeholder, '');
+      option.disabled = true;
+      node.append(option);
+    }
+    for (const [key, text] of choices) node.append(new Option(text, key));
+    if (value !== null && value !== undefined) node.value = value;
+    if (node.selectedIndex < 0) node.selectedIndex = 0;
+    node.onchange = () => update(node.value);
+    return node;
+  }
+
+  function input(value, placeholder = '') {
+    const field = el('input');
+    field.value = value || '';
+    field.placeholder = placeholder;
+    return field;
+  }
+
+  const root = (current) => '/api/v1/sessions/' + encodeURIComponent(current.session);
+  const alive = (current) => current === model;
+
+  async function request(current, path, data, method = data === undefined ? 'GET' : 'POST') {
+    const response = await fetch(root(current) + path, {
+      method,
+      headers: data === undefined ? {} : { 'Content-Type': 'application/json' },
+      body: data === undefined ? undefined : JSON.stringify(data),
+    });
+    const text = await response.text();
+    let result = null;
+    if (text) {
+      try {
+        result = JSON.parse(text);
+      } catch {
+        if (response.ok) throw new Error('服务器返回了无效的 JSON 响应');
+        result = text;
+      }
+    }
+    if (!response.ok) {
+      const detail = result && typeof result === 'object' ? result.detail || result : result;
+      const reason =
+        typeof detail === 'string' ? detail : detail && (detail.error || JSON.stringify(detail));
+      throw new Error(`请求失败（HTTP ${response.status}）${reason ? '：' + reason : ''}`);
+    }
+    return result;
+  }
+
+  function time(row) {
+    const bounds = (model?.cleaner || model?.editor)?.bounds;
+    if (!bounds?.length) return fmtTime(row);
+    const ns = BigInt(bounds[Math.max(0, Math.min(row, bounds.length - 1))]) - BigInt(bounds[0]);
+    return `${(Number(ns) / 1e9).toFixed(3)} 秒（行 ${row}）`;
+  }
+
+  function seek(row) {
+    if (!state.nRows) return;
+    playEnd = null;
+    stopPlay();
+    showRow(row);
+  }
+
+  function play(start, end) {
+    seek(start);
+    playEnd = end - 1;
+    if (end - start > 1) togglePlay();
+  }
+
+  const editorApi = {
+    el,
+    button,
+    select,
+    actions,
+    label,
+    message,
+    render,
+    time,
+    seek,
+    play,
+    updateNavigation,
+    row: () => state.row,
+    save: saveAnnotations,
+    loadLegacy,
+    changeVocabulary,
+  };
+  const cleanerApi = { ...editorApi, save: saveCleaning };
+
+  function busy(current, ...kinds) {
+    return app.jobs.activeFor(current.session).some((entry) => kinds.includes(entry.kind));
+  }
+
+  function dirty(current) {
+    return current?.offsetDirty || current?.cleaner?.dirty || current?.editor?.dirty;
+  }
+
+  function canLeave() {
+    if (model?.pendingWrite) {
+      message('正在提交，请等待操作完成');
+      return false;
+    }
+    return !dirty(model) || confirm('当前会话有未保存修改。放弃修改并切换？');
+  }
+
+  function updateNavigation() {
+    const current = model;
+    const available = {
+      alignment: !!current?.session,
+      cleaning: !!current?.alignment?.reviewed && !current.offsetDirty && !current.editor?.dirty,
+      annotations:
+        !!current?.alignment?.reviewed &&
+        !!current.cleaning?.ready &&
+        !current.offsetDirty &&
+        !current.cleaner?.dirty,
+      quality: !!current?.annotationsReady && !dirty(current),
+      export: !!current?.annotationsReady && !dirty(current),
+    };
+    for (const node of steps) {
+      node.disabled = !available[node.dataset.stage];
+      if (node.dataset.stage === current?.stage) node.setAttribute('aria-current', 'step');
+      else node.removeAttribute('aria-current');
+    }
+    document.getElementById('workbench-dirty').textContent = dirty(current) ? '有未保存修改' : '';
+  }
+
+  async function loadAlignment(current, versions = false) {
+    const [alignment, revisions] = await Promise.all([
+      request(current, '/workbench/alignment'),
+      versions ? request(current, '/alignment/revisions') : Promise.resolve(null),
+    ]);
+    if (!alive(current)) return;
+    if (current.alignment?.key && current.alignment.key !== alignment.key) {
+      current.annotationsReady = false;
+      current.cleaner = null;
+      current.cleaning = null;
+      current.editor = null;
+      current.reports = [];
+      current.export = null;
+    }
+    current.alignment = alignment;
+    if (revisions) current.revisions = revisions;
+    const available = alignmentStreams(current);
+    if (!available.some((stream) => stream.id === current.stream)) {
+      current.stream = available[0]?.id;
+      resetOffset(current);
+    }
+  }
+
+  async function loadCleaning(current) {
+    const data = await request(current, '/workbench/cleaning');
+    if (!alive(current)) return;
+    current.cleaning = data.cleaning;
+    current.cleaner = new app.FragmentEditor(
+      { ...data, mode: 'clean', base_revision: data.cleaning.revision },
+      cleanerApi,
+    );
+  }
+
+  async function loadEditor(current, legacy = false, vocabularyId = null) {
+    const query = new URLSearchParams();
+    if (legacy) query.set('migrate_legacy', 'true');
+    if (vocabularyId) query.set('vocabulary', vocabularyId);
+    const suffix = query.size ? '?' + query : '';
+    const [data, catalog] = await Promise.all([
+      request(current, '/workbench/annotations' + suffix),
+      request(current, '/workbench/vocabularies'),
+    ]);
+    if (!alive(current)) return;
+    current.vocabularies = catalog;
+    current.editor = new app.FragmentEditor({ ...data, catalog }, editorApi);
+    if (legacy) {
+      for (const segment of current.editor.document.segments)
+        segment.segment_id ||= crypto.randomUUID();
+      current.editor.migrate = true;
+      message(data.migration?.warnings?.join(' · ') || '已载入迁移预览，请检查固定指令后保存');
+    }
+    current.annotationsReady =
+      data.annotations_ready &&
+      data.cleaning.key === current.cleaning?.key &&
+      data.document.vocabulary_lock?.sha256 === data.vocabulary.sha256;
+  }
+
+  async function changeVocabulary(vocabularyId) {
+    const current = model;
+    if (!current?.editor || vocabularyId === current.editor.vocabulary.vocabulary_id) return;
+    if (
+      current.editor.dirty &&
+      !confirm('切换词表会重新载入 Task 和指令，并放弃当前未保存修改。继续？')
+    ) {
+      render();
+      return;
+    }
+    try {
+      await loadEditor(current, false, vocabularyId);
+      if (!alive(current)) return;
+      message('已切换词表；已有锁定标注需要选择新 Task，并显式启用词表迁移后保存');
+      render();
+    } catch (error) {
+      if (alive(current)) message(error.message);
+    }
+  }
+
+  async function loadLegacy() {
+    const current = model;
+    if (current.editor.dirty && !confirm('放弃当前编辑并检查旧标注迁移？')) return;
+    await loadEditor(current, true, current.editor.vocabulary.vocabulary_id);
+    if (alive(current)) render();
+  }
+
+  async function loadReports(current) {
+    const data = await request(current, '/workbench/quality');
+    if (!alive(current)) return;
+    current.reports = data.episodes;
+    if (!data.episodes.some((item) => item.episode_id === current.qualitySelection)) {
+      current.qualitySelection = data.episodes[0]?.episode_id;
+    }
+  }
+
+  async function loadExport(current) {
+    const data = await request(current, '/workbench/export');
+    if (!alive(current)) return;
+    const prior = current.export;
+    if (prior?.source_key !== data.source_key || !current.exportSelection) {
+      current.exportSelection = new Set(data.episodes.map((item) => item.episode_id));
+    } else {
+      const known = new Set(prior.episodes.map((item) => item.episode_id));
+      const selected = current.exportSelection;
+      current.exportSelection = new Set(
+        data.episodes
+          .map((item) => item.episode_id)
+          .filter((id) => selected.has(id) || !known.has(id)),
+      );
+    }
+    current.export = data;
+  }
+
+  async function changeStage(stage) {
+    const current = model;
+    if (!current?.session || current.pendingWrite || current.stage === stage) return;
+    if (current.offsetDirty && stage !== 'alignment') {
+      message('请先应用或放弃当前对齐草稿');
+      return;
+    }
+    if (current.cleaner?.dirty && ['annotations', 'quality', 'export'].includes(stage)) {
+      message('请先保存视频清洗');
+      return;
+    }
+    if (current.editor?.dirty && ['cleaning', 'quality', 'export'].includes(stage)) {
+      message('请先保存任务标注');
+      return;
+    }
+    const transition = ++current.transition;
+    message('');
+    if (stage === 'cleaning' && !current.cleaner) await loadCleaning(current);
+    if (stage === 'annotations') {
+      if (!current.cleaning?.ready) return;
+      if (!current.editor) await loadEditor(current);
+    }
+    if (stage === 'quality') await loadReports(current);
+    if (stage === 'export') await loadExport(current);
+    if (!alive(current) || transition !== current.transition) return;
+    current.stage = stage;
+    render();
+  }
+
+  for (const node of steps)
+    node.onclick = async () => {
+      const current = model;
+      try {
+        await changeStage(node.dataset.stage);
+      } catch (error) {
+        if (alive(current)) message(error.message);
+      }
+    };
+
+  async function open(session, { discardConfirmed = false } = {}) {
+    if (!discardConfirmed && !canLeave()) return;
+    app.setAlignmentPreview(null);
+    const current = {
+      session,
+      stage: 'alignment',
+      alignmentStage: 'camera',
+      reports: [],
+      filter: 'all',
+      transition: 0,
+      previewSeq: 0,
+      delta: 0,
+    };
+    model = current;
+    playEnd = null;
+    message('');
+    render();
+    if (!session) return;
+    try {
+      const tasks = await request(current, '/workbench/jobs');
+      if (!alive(current)) return;
+      for (const job of tasks.filter((item) => managedJobs.includes(item.kind))) {
+        app.jobs.start(job, { session, kind: job.kind, label: job.label });
+      }
+      await loadAlignment(current, true);
+      if (!alive(current)) return;
+      if (current.alignment.reviewed) {
+        await loadCleaning(current);
+        if (alive(current) && current.cleaning?.ready) await loadEditor(current);
+      }
+      if (alive(current)) render();
+    } catch (error) {
+      if (alive(current)) message(error.message);
+    }
+  }
+
+  function alignmentStreams(current) {
+    const status = current.alignment;
+    if (!status) return [];
+    if (current.alignmentStage === 'camera') {
+      return status.streams.filter((stream) => stream.role === 'wrist');
+    }
+    return status.streams.filter((stream) => stream.id === status.anchor_stream_id);
+  }
+
+  function activeStream(current) {
+    const available = alignmentStreams(current);
+    return available.find((stream) => stream.id === current.stream) || available[0];
+  }
+
+  function changeAlignmentStage(current, stage) {
+    if (stage === current.alignmentStage) return;
+    if (current.offsetDirty && !confirm('放弃当前偏移草稿并切换对齐步骤？')) return;
+    current.alignmentStage = stage;
+    current.stream = alignmentStreams(current)[0]?.id;
+    current.unlock = false;
+    resetOffset(current);
+    render();
+  }
+
+  function resetOffset(current) {
+    current.offsetDirty = false;
+    current.delta = 0;
+    current.preview = null;
+    current.comparison = null;
+    current.previewSeq += 1;
+    app.setAlignmentPreview(null);
+  }
+
+  function normaliseOffset(delta) {
+    const rounded = Math.round(delta * 1000) / 1000;
+    return Object.is(rounded, -0) ? 0 : rounded;
+  }
+
+  function formatOffset(delta) {
+    return delta.toFixed(3).replace(/\.?0+$/, '');
+  }
+
+  function setOffset(current, delta, updateField) {
+    current.delta = normaliseOffset(delta);
+    current.offsetDirty = current.delta !== 0;
+    current.preview = current.comparison = null;
+    current.previewSeq += 1;
+    app.setAlignmentPreview(null);
+    if (updateField) current.offsetInput.value = formatOffset(current.delta);
+    paintOffset(current);
+    updateNavigation();
+  }
+
+  function paintOffset(current) {
+    const delta = current.delta;
+    const wristIds = alignmentStreams(current)
+      .map((stream) => stream.id)
+      .join('＋');
+    const target = current.alignmentStage === 'camera' ? `双腕相机（${wristIds}）` : '四路图像整体';
+    const direction = delta < 0 ? '提前' : delta > 0 ? '延后' : '无新增偏移';
+    if (!current.offsetText) return;
+    const text = delta ? `${target} ${direction} ${Math.abs(delta).toFixed(3)} ms` : direction;
+    current.offsetText.textContent = text;
+    current.offsetText.title = text;
+    current.apply.disabled =
+      !current.preview || !!current.pendingWrite || busy(current, 'alignment-auto', 'adjust-apply');
+  }
+
+  function previewPlan(current, payload) {
+    const streams = {};
+    for (const row of payload.window_rows) {
+      for (const [id, match] of Object.entries(row.streams)) {
+        if (!match.sample_id) continue;
+        if (!streams[id]) streams[id] = {};
+        streams[id][row.row] = match.sample_id;
+      }
+    }
+    return {
+      session: current.session,
+      startRow: payload.window_rows[0].row,
+      endRow: payload.window_rows[payload.window_rows.length - 1].row,
+      streams,
+    };
+  }
+
+  async function previewOffset(current) {
+    if (!current.offsetDirty || !Number.isFinite(current.delta)) return;
+    const sequence = ++current.previewSeq;
+    const at = state.row;
+    const isCurrent = () => alive(current) && sequence === current.previewSeq;
+    const grid = await request(current, '/alignment/row/' + at);
+    if (!isCurrent()) return;
+    const cameraStage = current.alignmentStage === 'camera';
+    const stream = activeStream(current);
+    const match = grid.frame.streams[stream.id];
+    const reference = cameraStage ? grid.frame.streams[current.alignment.anchor_stream_id] : match;
+    if (!match?.sample_id || !match.aligned_timestamp_ns || !reference?.aligned_timestamp_ns) {
+      throw new Error('此参考帧没有匹配视频，请换一帧');
+    }
+    if (grid.revision !== current.alignment.revision)
+      throw new Error('对齐版本已变化，请重新打开当前会话');
+    const target = BigInt(reference.aligned_timestamp_ns) + BigInt(Math.round(current.delta * 1e6));
+    const draft = {
+      base_revision: grid.revision,
+      scope: cameraStage ? 'wrist_group' : 'camera_group',
+      stage: current.alignmentStage,
+      stream_id: stream.id,
+      group_id: null,
+      anchor_sample_id: match.sample_id,
+      target_robot_timestamp_ns: target.toString(),
+      allow_individual_stereo_adjustment: false,
+      created_by: 'operator',
+      workbench_key: current.alignment.key,
+    };
+    const payload = await request(current, '/alignment/adjustments/preview', draft);
+    if (!isCurrent()) return;
+    current.comparison = payload;
+    current.preview = payload.can_apply ? { ...draft, preview_proof: payload.preview_proof } : null;
+    app.setAlignmentPreview(previewPlan(current, payload));
+    message(
+      payload.can_apply
+        ? '调整后预览已载入主视频区，点击播放连续检查；确认无误后应用当前调整'
+        : '预览未通过质量门禁，请调整偏移后重试',
+    );
+    render();
+  }
+
+  function runPreview(current) {
+    previewOffset(current).catch((error) => {
+      if (alive(current)) message(error.message);
+    });
+  }
+
+  async function job(current, path, data) {
+    if (current.pendingWrite) return;
+    let result;
+    current.pendingWrite = true;
+    try {
+      result = await request(current, path, data, 'POST');
+    } finally {
+      current.pendingWrite = false;
+    }
+    if (!alive(current)) return;
+    current.lastJob = result.id;
+    app.jobs.start(result, { session: current.session });
+    render();
+  }
+
+  function comparison(current) {
+    const result = current.comparison;
+    const panel = el('div', undefined, 'workbench-comparison');
+    if (!result) return panel;
+    panel.append(
+      el(
+        'p',
+        `局部有效覆盖率 ${(result.coverage_before * 100).toFixed(1)}% → ${(result.coverage_after * 100).toFixed(1)}%`,
+      ),
+    );
+    const grid = el('div', undefined, 'workbench-preview-grid');
+    for (const key of ['before', 'after']) {
+      const col = el('div');
+      const frame = result.frame[key];
+      col.append(el('strong', key === 'before' ? '调整前' : '调整后'));
+      for (const id of result.affected_stream_ids) {
+        const match = frame.streams[id];
+        if (!match?.sample_id) continue;
+        const photo = el('img');
+        photo.alt = id;
+        photo.src =
+          root(current) +
+          '/alignment/image?' +
+          new URLSearchParams({ stream_id: id, sample_id: match.sample_id });
+        const figure = el('figure');
+        const cameraStage = current.alignmentStage === 'camera';
+        const error = Number(cameraStage ? match.camera_error_ms : match.error_ms);
+        figure.append(
+          photo,
+          el(
+            'figcaption',
+            `${id} · ${cameraStage ? '图像—内窥镜' : '图像—机器人'}匹配误差 ` +
+              (Number.isFinite(error) ? error.toFixed(3) : '—') +
+              ' ms',
+          ),
+        );
+        col.append(figure);
+      }
+      grid.append(col);
+    }
+    panel.append(grid);
+    if (result.over_gap_count || result.out_of_range_ranges.length) {
+      panel.append(
+        el(
+          'p',
+          `新增超差帧 ${result.over_gap_count} · 缺失或越界区间 ${result.out_of_range_ranges.length}`,
+          'workbench-warn',
+        ),
+      );
+    }
+    for (const warning of result.warnings) panel.append(el('p', warning, 'workbench-warn'));
+    return panel;
+  }
+
+  function renderAlignment(current) {
+    const status = current.alignment;
+    if (!status) return body.append(el('p', '正在载入对齐状态'));
+    const running = busy(current, 'alignment-auto', 'adjust-apply');
+    const cameraStage = current.alignmentStage === 'camera';
+    const stateLabel = running
+      ? '重建中'
+      : !status.ready
+        ? '未分析'
+        : !status.gate_ok
+          ? '需要处理'
+          : current.preview
+            ? '可以应用'
+            : current.offsetDirty
+              ? '调整中'
+              : status.reviewed
+                ? '已生效'
+                : '待复核';
+    body.append(actions(el('strong', stateLabel)));
+    if (!status.ready) {
+      body.append(
+        button('开始自动对齐', () => job(current, '/workbench/alignment/auto', {}), running),
+      );
+      return;
+    }
+    if (!status.gate_ok) body.append(el('p', '对齐版本或质量报告需重新处理', 'workbench-warn'));
+    for (const warning of status.quality.warnings || [])
+      body.append(el('p', warning, 'workbench-warn'));
+
+    const cameraStep = button(
+      '1. 腕机 — 双目内窥镜',
+      () => changeAlignmentStage(current, 'camera'),
+      running,
+    );
+    const robotStep = button(
+      '2. 四路图像 — 机器人状态',
+      () => changeAlignmentStage(current, 'robot'),
+      running,
+    );
+    cameraStep.setAttribute('aria-pressed', String(cameraStage));
+    robotStep.setAttribute('aria-pressed', String(!cameraStage));
+    body.append(actions(cameraStep, robotStep));
+
+    const stream = activeStream(current);
+    if (!stream) {
+      body.append(
+        el('p', cameraStage ? 'Session 中没有可调整的腕部相机' : 'Session 中没有内窥镜主视角'),
+      );
+      return;
+    }
+    const adjustableStreams = alignmentStreams(current);
+    body.append(
+      el(
+        'p',
+        cameraStage
+          ? `第一步：以 ${status.anchor_stream_id} 为主视角，同时调整两台腕部相机。负值提前、正值延后，双腕保持相同偏移，双目保持锁定。`
+          : '第二步：将四路图像作为整体与机器人状态对齐。这里只修改公共偏移，第一步建立的相机间相对偏移会完整保留。',
+      ),
+    );
+    if (cameraStage) {
+      body.append(
+        el(
+          'p',
+          `双腕相机（${adjustableStreams.map((item) => item.id).join('＋')}）`,
+          'workbench-wrist-group',
+        ),
+      );
+      const wristOffsets = new Set(adjustableStreams.map((item) => item.camera_offset_ns));
+      if (wristOffsets.size > 1) {
+        body.append(
+          el(
+            'p',
+            '历史版本中的双腕偏移不一致；应用本次调整后，两台腕部相机将使用相同的绝对偏移。',
+            'workbench-warn',
+          ),
+        );
+      }
+    } else {
+      const anchorPicker = select(
+        adjustableStreams.map((item) => [item.id, item.id]),
+        stream.id,
+        null,
+        () => {},
+      );
+      anchorPicker.disabled = true;
+      body.append(actions(label('整体调整锚点', anchorPicker)));
+    }
+
+    const offsetInput = input(String(current.delta));
+    Object.assign(offsetInput, {
+      type: 'number',
+      step: '0.001',
+      disabled: running,
+      title: '输入相对当前版本的毫秒偏移，失焦或回车后自动预览',
+    });
+    offsetInput.oninput = () => setOffset(current, Number(offsetInput.value), false);
+    offsetInput.onchange = () => runPreview(current);
+    current.offsetInput = offsetInput;
+    current.offsetText = el('span', undefined, 'workbench-offset-status');
+    body.append(
+      actions(
+        label('偏移 (ms)', offsetInput),
+        current.offsetText,
+        ...[-10, -1, 1, 10].map((value) =>
+          button(
+            (value > 0 ? '+' : '') + value + ' ms',
+            () => {
+              setOffset(current, current.delta + value, true);
+              runPreview(current);
+            },
+            running,
+          ),
+        ),
+        ...[-1, 1].map((value) =>
+          button(
+            (value > 0 ? '+' : '') + value + ' 帧',
+            () => {
+              setOffset(current, current.delta + (value * 1e3) / (status.fps || playbackFps), true);
+              runPreview(current);
+            },
+            running,
+          ),
+        ),
+        button('上一变化点', () => jumpChange(current, -1), running),
+        button('下一变化点', () => jumpChange(current, 1), running),
+      ),
+    );
+    if (current.comparison) {
+      body.append(
+        el(
+          'p',
+          `预览范围：第 ${current.comparison.window_rows[0].row}–${current.comparison.window_rows.at(-1).row} 行。` +
+            '使用主视频区播放按钮连续循环检查，机器人曲线与状态随时间行同步。',
+        ),
+      );
+    }
+    current.apply = button('应用当前调整', async () => {
+      const draft = current.preview;
+      if (!draft) return;
+      const linkage = current.alignmentStage === 'camera' ? '，同时应用到两台腕部相机' : '';
+      if (!confirm(current.offsetText.textContent + linkage + '。重建并应用这个调整？')) return;
+      await job(current, '/alignment/adjustments?background=true', draft);
+    });
+    body.append(
+      actions(
+        button(
+          '放弃调整',
+          () => {
+            resetOffset(current);
+            render();
+          },
+          running || !current.offsetDirty,
+        ),
+        current.apply,
+      ),
+    );
+    paintOffset(current);
+    if (current.comparison) {
+      const details = el('details');
+      details.append(el('summary', '查看前后对比与详细指标'), comparison(current));
+      body.append(details);
+    }
+
+    const revisions = current.revisions?.revisions || [];
+    const version = select(
+      [
+        ['0', '自动版本'],
+        ...revisions
+          .filter((item) => item.quality_ok)
+          .map((item) => [String(item.revision), '版本 ' + item.revision]),
+      ],
+      String(status.revision),
+      null,
+      () => {},
+    );
+    async function switchVersion(suffix) {
+      if (current.offsetDirty && !confirm('放弃当前偏移草稿并切换对齐版本？')) return;
+      await request(current, '/alignment/' + suffix, {}, 'POST');
+      if (!alive(current)) return;
+      resetOffset(current);
+      await refreshAlignment(current);
+    }
+    const advanced = el('details');
+    advanced.append(
+      el('summary', '高级操作'),
+      actions(
+        button(
+          '重新自动对齐',
+          () => job(current, '/workbench/alignment/auto', {}),
+          running || !!status.revision || current.offsetDirty,
+        ),
+        button(
+          '刷新状态',
+          async () => {
+            await open(current.session);
+          },
+          running,
+        ),
+        label('对齐版本', version),
+        button(
+          '切换版本',
+          () => switchVersion('revisions/' + version.value + '/activate'),
+          running,
+        ),
+        button('撤销', () => switchVersion('undo'), running || !status.revision),
+        button('重做', () => switchVersion('redo'), running),
+      ),
+    );
+    body.append(advanced);
+
+    const metrics = el('div', undefined, 'workbench-streams');
+    const entries = cameraStage
+      ? status.streams.filter((entry) => entry.role === 'wrist')
+      : status.streams;
+    for (const entry of entries) {
+      const metric = cameraStage ? entry.camera_error_ms : entry.error_ms;
+      const offset = cameraStage ? entry.camera_offset_ns : entry.robot_offset_ns;
+      const error = Number(metric?.p95 ?? metric?.p95_ms);
+      const direction = offset < 0 ? '提前' : offset > 0 ? '延后' : '偏移';
+      metrics.append(
+        el(
+          'p',
+          `${entry.id} · 有效覆盖 ${(100 * (entry.coverage || 0)).toFixed(1)}% · ` +
+            `${direction} ${(Math.abs(Number(offset)) / 1e6).toFixed(3)} ms` +
+            (Number.isFinite(error)
+              ? ` · P95 ${cameraStage ? '图像—内窥镜' : '图像—机器人'}误差 ${error.toFixed(3)} ms`
+              : ''),
+        ),
+      );
+    }
+    const review = async () => {
+      if (!alive(current) || current.pendingWrite) return;
+      if (current.offsetDirty || busy(current, 'alignment-auto', 'adjust-apply')) {
+        throw new Error('请先应用或放弃当前对齐调整');
+      }
+      current.pendingWrite = true;
+      body.inert = true;
+      try {
+        const result = await request(current, '/workbench/alignment', {
+          key: status.key,
+          streams: status.streams.map((item) => item.id),
+        });
+        if (!alive(current)) return;
+        current.alignment = result;
+        if (result.reviewed && !current.cleaner) await loadCleaning(current);
+      } finally {
+        current.pendingWrite = false;
+        if (alive(current)) render();
+      }
+    };
+    const blocked = running || !status.gate_ok || current.offsetDirty;
+    body.append(
+      metrics,
+      actions(
+        cameraStage
+          ? button(
+              '进入第二步：四路图像 — 机器人状态',
+              () => changeAlignmentStage(current, 'robot'),
+              blocked,
+            )
+          : button('完成时间对齐', review, blocked || status.reviewed),
+      ),
+    );
+  }
+
+  async function jumpChange(current, direction) {
+    const result = await request(
+      current,
+      '/workbench/alignment/change-point?' +
+        new URLSearchParams({
+          row: state.row,
+          direction,
+        }),
+    );
+    if (!alive(current)) return;
+    if (result.row === null) message('这个方向没有更多变化点');
+    else seek(result.row);
+  }
+
+  async function refreshAlignment(current) {
+    if (!alive(current)) return;
+    await loadAlignment(current, true);
+    if (!alive(current)) return;
+    app.events.emit('alignment.changed', { session: current.session, reason: 'workbench' });
+    if (!current.alignment.reviewed) current.stage = 'alignment';
+    render();
+  }
+
+  async function saveCleaning(complete) {
+    const current = model;
+    const cleaner = current.cleaner;
+    if (current.pendingWrite) return;
+    current.pendingWrite = true;
+    render();
+    try {
+      if (cleaner.dirty || !current.cleaning.ready) {
+        const { kept_ranges, excluded_ranges, exclusion_reasons } = cleaner.document;
+        const [start, end] = cleaner.span(cleaner.document.trim);
+        const trim = { start_ns: cleaner.bounds[start], end_ns: cleaner.bounds[end] };
+        const data = await request(
+          current,
+          '/workbench/cleaning',
+          {
+            key: current.alignment.key,
+            base_revision: cleaner.base,
+            trim,
+            kept_ranges,
+            excluded_ranges,
+            exclusion_reasons,
+          },
+          'PUT',
+        );
+        if (!alive(current)) return;
+        if (current.cleaning.key !== data.key) {
+          current.annotationsReady = false;
+          current.editor = null;
+          current.reports = [];
+          current.export = null;
+        }
+        current.cleaning = data;
+        cleaner.saved({ document: { ...cleaner.document, trim }, base_revision: data.revision });
+        message('已保存视频清洗范围');
+      }
+    } finally {
+      current.pendingWrite = false;
+      if (alive(current)) render();
+    }
+    if (complete && alive(current)) await changeStage('annotations');
+  }
+
+  async function saveAnnotations(complete) {
+    const current = model;
+    const editor = current.editor;
+    if (current.pendingWrite) return;
+    if (!editor.document.task) throw new Error('请先选择 Task 及指令');
+    current.pendingWrite = true;
+    render();
+    try {
+      if (editor.dirty || !current.annotationsReady) {
+        const data = await request(
+          current,
+          '/workbench/annotations',
+          {
+            key: current.alignment.key,
+            cleaning_key: current.cleaning?.key,
+            base_revision: editor.base,
+            document: editor.document,
+            vocabulary_id: editor.vocabulary.vocabulary_id,
+            migrate_vocabulary: editor.migrate,
+          },
+          'PUT',
+        );
+        if (!alive(current)) return;
+        editor.saved(data);
+        current.annotationsReady = true;
+        current.export = null;
+        current.reports = [];
+        app.events.emit('annotations.saved', { session: current.session, document: data.document });
+        message('已保存标注版本 ' + editor.base);
+      }
+    } finally {
+      current.pendingWrite = false;
+      if (alive(current)) render();
+    }
+    if (complete && alive(current)) {
+      await changeStage('quality');
+      if (
+        alive(current) &&
+        (!current.reports.length || current.reports.every((item) => item.status === 'stale'))
+      ) {
+        await job(current, '/workbench/quality', {});
+      }
+    }
+  }
+
+  function renderQuality(current) {
+    const statuses = [
+      ['all', '全部'],
+      ['fail', '有错误'],
+      ['warn', '有警告'],
+      ...Object.entries(names),
+    ];
+    const controls = actions(
+      label(
+        '筛选',
+        select(statuses, current.filter, null, (key) => {
+          current.filter = key;
+          render();
+        }),
+      ),
+      button(
+        '运行系统检查',
+        () => job(current, '/workbench/quality', {}),
+        busy(current, 'episode-quality'),
+      ),
+    );
+    body.append(controls);
+    const filtered = current.reports.filter(
+      (item) =>
+        item.status === current.filter ||
+        current.filter === 'all' ||
+        item.checks.some((check) => check.status === current.filter),
+    );
+    const section = el('div', undefined, 'workbench-quality');
+    const list = el('div', undefined, 'workbench-candidates');
+    for (const [i, entry] of current.reports.entries()) {
+      if (!filtered.includes(entry)) continue;
+      const errors = entry.checks.filter((check) => check.status === 'fail').length;
+      const item = button(
+        `Episode ${i + 1} · ${names[entry.status]} · ${entry.n_samples} 帧 · ${errors} 个错误`,
+        () => {
+          current.qualitySelection = entry.episode_id;
+          seek(current.editor.index(entry.start_ns));
+          render();
+        },
+      );
+      item.setAttribute('aria-pressed', entry.episode_id === current.qualitySelection);
+      list.append(item);
+    }
+    if (!list.children.length) list.append(el('p', '当前筛选没有 Episode'));
+    section.append(list);
+    const item =
+      filtered.find((entry) => entry.episode_id === current.qualitySelection) || filtered[0];
+    if (!item) return body.append(section);
+    const detail = el('div', undefined, 'workbench-quality-detail');
+    const start = current.editor.index(item.start_ns),
+      end = current.editor.index(item.end_ns);
+    detail.append(
+      actions(
+        el('strong', names[item.status]),
+        el('span', item.is_complete_task ? '完整任务' : '连续片段'),
+        button('开头', () => seek(start)),
+        button('中间', () => seek(Math.floor((start + end) / 2))),
+        button('结尾', () => seek(end - 1)),
+        button('连续播放', () => play(start, end)),
+      ),
+    );
+    for (const [status, title] of [
+      ['fail', '错误'],
+      ['warn', '警告'],
+      ['pass', '通过项'],
+    ]) {
+      const checks = item.checks.filter((check) => check.status === status);
+      if (!checks.length) continue;
+      const group = el('details');
+      group.open = status !== 'pass';
+      group.append(el('summary', `${title}（${checks.length}）`));
+      const issues = el('ul');
+      for (const check of checks) {
+        const row = el('li');
+        row.append(
+          button([check.stream, check.message].filter(Boolean).join(' · '), () =>
+            seek(current.editor.index(check.start_ns || item.start_ns)),
+          ),
+        );
+        if (check.actual != null || check.threshold != null)
+          row.append(
+            el(
+              'small',
+              ' 实际 ' +
+                JSON.stringify(check.actual) +
+                ' · 阈值 ' +
+                JSON.stringify(check.threshold),
+            ),
+          );
+        issues.append(row);
+      }
+      group.append(issues);
+      detail.append(group);
+    }
+    const source = el('details');
+    source.append(
+      el('summary', '来源与验收记录'),
+      el('pre', JSON.stringify({ source: item.source, decisions: item.decisions || [] }, null, 2)),
+    );
+    const acknowledge = el('input');
+    acknowledge.type = 'checkbox';
+    const reason = input('', '返工或排除原因');
+    const stage = select(
+      [
+        ['alignment', '时间对齐'],
+        ['cleaning', '视频清洗'],
+        ['annotations', '任务标注'],
+      ],
+      null,
+      '返回阶段',
+      () => {},
+    );
+    const actionsDisabled = item.status === 'stale' || dirty(current);
+    async function decide(decision) {
+      if (!alive(current) || current.pendingWrite) return;
+      const reworkStage = stage.value;
+      if (decision === 'rework' && !reworkStage) return;
+      current.pendingWrite = true;
+      body.inert = true;
+      try {
+        await request(current, '/workbench/quality/decision', {
+          key: item.source_key,
+          episode_id: item.episode_id,
+          decision,
+          reason: reason.value,
+          stage: reworkStage,
+          acknowledge: acknowledge.checked,
+        });
+        if (!alive(current)) return;
+        await loadReports(current);
+      } finally {
+        current.pendingWrite = false;
+        if (alive(current)) body.inert = false;
+      }
+      if (!alive(current)) return;
+      if (decision === 'rework') await changeStage(reworkStage);
+      render();
+    }
+    const rework = button('返工', () => decide('rework'), actionsDisabled || !stage.value);
+    stage.onchange = () => {
+      rework.disabled = actionsDisabled || !stage.value;
+    };
+    const warns = item.checks.some((check) => check.status === 'warn');
+    const fails = item.checks.some((check) => check.status === 'fail');
+    const pass = button(
+      '通过当前 Episode',
+      () => decide('passed'),
+      fails || warns || actionsDisabled || item.status === 'excluded' || item.status === 'passed',
+    );
+    acknowledge.onchange = () => {
+      pass.disabled =
+        !acknowledge.checked ||
+        fails ||
+        actionsDisabled ||
+        item.status === 'excluded' ||
+        item.status === 'passed';
+    };
+    detail.append(source);
+    if (warns) detail.append(label('我已知悉当前 Episode 的警告', acknowledge));
+    detail.append(
+      actions(
+        pass,
+        reason,
+        stage,
+        rework,
+        item.status === 'excluded'
+          ? button('取消排除', () => decide('unreviewed'), actionsDisabled)
+          : button('排除 Episode', () => decide('excluded'), actionsDisabled),
+      ),
+    );
+    section.append(detail);
+    body.append(
+      section,
+      button(
+        '进入生成数据集',
+        () => changeStage('export'),
+        !current.reports.some((entry) => entry.status === 'passed'),
+      ),
+    );
+  }
+
+  function renderExport(current) {
+    const data = current.export;
+    if (!data) return;
+    const selection = current.exportSelection;
+    const list = el('div', undefined, 'workbench-candidates');
+    for (const [i, entry] of data.episodes.entries()) {
+      const box = el('input');
+      box.type = 'checkbox';
+      box.checked = selection.has(entry.episode_id);
+      box.onchange = () => {
+        if (box.checked) selection.add(entry.episode_id);
+        else selection.delete(entry.episode_id);
+        render();
+      };
+      list.append(
+        label(
+          `Episode ${i + 1} · ${entry.is_complete_task ? '完整任务' : '连续片段'} · ${entry.n_samples} 帧`,
+          box,
+        ),
+      );
+    }
+    const selected = data.episodes.filter((item) => selection.has(item.episode_id));
+    const frames = selected.reduce((total, item) => total + item.n_samples, 0);
+    const complete = selected.filter((item) => item.is_complete_task).length;
+    body.append(
+      el(
+        'p',
+        `${selected.length} 个 Episode · ${frames} 帧 · ${(frames / data.fps).toFixed(2)} 秒 · ` +
+          `${complete} 个完整任务 / ${selected.length - complete} 个连续片段`,
+      ),
+      list,
+    );
+    if (!data.episodes.length) body.append(el('p', '当前版本没有验收通过的 Episode'));
+    const p = data.profile;
+    body.append(
+      el(
+        'p',
+        `目标 ${data.target} · LeRobot v${p.format_version} · ${data.fps} Hz · ${p.video_codec} · 无效值策略 ${p.on_invalid}`,
+      ),
+    );
+    const sizes = Object.entries(p.image_sizes).map(
+      ([id, [height, width]]) => `${id} ${width}×${height}`,
+    );
+    if (sizes.length) body.append(el('p', sizes.join(' · ')));
+    const estimate =
+      ((frames / data.fps) * data.estimated_video_mbps_per_stream * sizes.length) / 8;
+    body.append(
+      el('p', `预计编码视频约 ${estimate.toFixed(1)} MB · 保留 Episode IR 与 state/action 数据`),
+    );
+    body.append(el('p', '每次生成写入独立版本目录。'));
+    if (data.last_export) {
+      const last = data.last_export;
+      const detail = el('details');
+      detail.append(
+        el('summary', last.stale ? '最近生成已过期' : '最近生成已通过官方回读'),
+        el('pre', JSON.stringify(last, null, 2)),
+      );
+      body.append(detail);
+    }
+    body.append(
+      button(
+        '生成数据集',
+        () =>
+          job(current, '/workbench/export', {
+            key: data.source_key,
+            episodes: selected.map((item) => item.episode_id),
+          }),
+        !selected.length || dirty(current) || busy(current, 'dataset-generate'),
+      ),
+    );
+  }
+
+  function renderJob(current) {
+    jobPanel.replaceChildren();
+    if (!current?.session) return;
+    const entry =
+      app.jobs.get(current.lastJob) ||
+      app.jobs.activeFor(current.session).find((item) => managedJobs.includes(item.kind));
+    if (!entry) return;
+    const status =
+      entry.status === 'done'
+        ? '已完成'
+        : entry.terminal
+          ? [entry.stage, entry.error || '失败'].filter(Boolean).join(' · ')
+          : (entry.stage || '运行中') + (entry.progress == null ? '' : ` ${entry.progress}%`);
+    const details = el('details');
+    details.open = !!current.logOpen;
+    const log = el('pre', current.logText || '');
+    details.append(el('summary', '任务日志'), log);
+    details.ontoggle = async () => {
+      if (!alive(current) || !details.isConnected) return;
+      current.logOpen = details.open;
+      if (!details.open) return;
+      try {
+        const text = await app.jobs.log(entry.id);
+        if (alive(current) && details.isConnected && details.open)
+          log.textContent = current.logText = text;
+      } catch (error) {
+        if (alive(current) && details.isConnected && details.open)
+          log.textContent = '无法读取任务日志: ' + error.message;
+      }
+    };
+    jobPanel.append(
+      actions(
+        el('span', entry.label + ' · ' + status),
+        button(
+          '取消任务',
+          () => app.jobs.cancel(entry.id),
+          entry.terminal || entry.cancelRequested,
+        ),
+      ),
+      details,
+    );
+  }
+
+  function render() {
+    const current = model;
+    updateNavigation();
+    body.replaceChildren();
+    if (current?.session) {
+      if (current.stage === 'alignment') renderAlignment(current);
+      else if (current.stage === 'cleaning')
+        current.cleaner?.render(body, current.alignment.streams);
+      else if (current.stage === 'annotations')
+        current.editor?.render(body, current.alignment.streams);
+      else if (current.stage === 'quality') renderQuality(current);
+      else renderExport(current);
+      body.inert = !!current.pendingWrite;
+    } else {
+      body.inert = false;
+      body.append(el('p', '请选择 Session'));
+    }
+    renderJob(current);
+  }
+
+  app.events.on('job.changed', ({ entry, terminal }) => {
+    const current = model;
+    if (!current?.session || entry.session !== current.session || !managedJobs.includes(entry.kind))
+      return;
+    if (!current.lastJob || !terminal) current.lastJob = entry.id;
+    if (!terminal) return renderJob(current);
+    (async () => {
+      if (entry.status === 'done') {
+        if (['adjust-apply', 'alignment-auto'].includes(entry.kind)) {
+          resetOffset(current);
+          await refreshAlignment(current);
+        } else if (entry.kind === 'episode-quality') {
+          await loadReports(current);
+          if (alive(current) && current.stage === 'export') await loadExport(current);
+        } else if (current.stage === 'export') await loadExport(current);
+      }
+      if (alive(current)) render();
+    })().catch((error) => {
+      if (alive(current)) message(error.message);
+    });
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.target.matches('input, select, textarea, [contenteditable]')) return;
+    const editor =
+      model?.stage === 'cleaning'
+        ? model.cleaner
+        : model?.stage === 'annotations'
+          ? model.editor
+          : null;
+    if (!editor || !event.ctrlKey) return;
+    const key = event.key.toLowerCase();
+    if (key === 'z' || key === 'y') {
+      event.preventDefault();
+      const redo = key === 'y' || event.shiftKey;
+      editor.history(redo ? editor.redo : editor.undo, redo ? editor.undo : editor.redo);
+    }
+  });
+
+  window.addEventListener('beforeunload', (event) => {
+    if (dirty(model)) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  });
+
+  app.workbench = {
+    open,
+    canLeave,
+    focusJob(entry) {
+      model.lastJob = entry.id;
+      model.logOpen = true;
+      renderJob(model);
+      jobPanel.scrollIntoView({ block: 'nearest' });
+    },
+    playhead(row) {
+      if (playEnd !== null && row >= playEnd) {
+        const end = playEnd;
+        playEnd = null;
+        stopPlay();
+        if (row !== end) showRow(end);
+      }
+      if (model?.stage === 'cleaning') model.cleaner?.paintPlayhead(row);
+      else if (model?.stage === 'annotations') model.editor?.paintPlayhead(row);
+    },
+  };
+  open(null);
+})();

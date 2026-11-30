@@ -1,0 +1,28 @@
+schema_version: 2
+vocabulary_id: surgical_basic
+version: 1.0.0
+status: finalized
+last_updated: "2026-11-23"
+owner: "任务与数据标注负责人"
+language: zh-CN
+allow_custom_instruction: false
+tasks:
+  - id: suturing
+    label_zh: 缝合
+    label_en: suturing
+    instructions:
+      - id: complete_task
+        text: 完成缝合操作。
+    subtasks:
+      - id: position_needle
+        label_zh: 摆位
+        label_en: position needle
+        instructions:
+          - id: default
+            text: 调整缝针位置。
+      - id: tie_knot
+        label_zh: 打结
+        label_en: tie knot
+        instructions:
+          - id: default
+            text: 完成打结。

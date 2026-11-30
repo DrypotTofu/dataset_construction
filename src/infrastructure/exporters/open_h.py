@@ -1,0 +1,96 @@
+"""Open-H-Embodiment mapping (execution plan P4-08).
+
+The mapping is deliberately isolated from the LeRobot exporter: Open-H is a
+research data schema, not a LeRobot variant.  This module produces a documented
+JSONL target sample; it does not claim conformance to an unverified official
+writer, and it does not share assumptions with ``lerobot_v3``.
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+from application.export.base import DatasetExporter, ExportPlan
+from domain.episode_ir import EpisodeIR
+from infrastructure.persistence.atomic_io import atomic_write_text
+
+SCHEMA_VERSION = 0.1
+
+
+def _json_values(values) -> list[float | None]:
+    return [float(value) if math.isfinite(value) else None for value in values]
+
+
+class OpenHExporter(DatasetExporter):
+    name = 'open_h'
+
+    def to_episode(self, episode: EpisodeIR) -> dict[str, Any]:
+        observations = []
+        for sample in episode.samples:
+            observations.append({
+                'timestamp_ns': sample.timeline_timestamp_ns,
+                'state': _json_values(sample.state),
+                'images': {stream_id: frame.filename
+                           for stream_id, frame in sample.frames.items()},
+                'valid': bool(sample.valid),
+            })
+        actions = [_json_values(sample.action) for sample in episode.samples]
+        return {
+            'schema_version': SCHEMA_VERSION,
+            'episode_id': episode.episode_id,
+            'language': {
+                'task': episode.task_id,
+                'subtask': episode.subtask_id,
+                'instruction': episode.instruction,
+                'instruction_id': episode.instruction_id,
+            },
+            'observations': observations,
+            'actions': actions,
+            'action_chunks': [[_json_values(step) for step in sample.chunk]
+                              for sample in episode.samples],
+            'provenance': {
+                'session_id': episode.session_id,
+                'parent_session_id': episode.parent_session_id,
+                'alignment_revision': episode.alignment_revision,
+                'annotation_revision': episode.annotation_revision,
+                'reference_timeline_id': episode.reference_timeline_id,
+                'config_hash': episode.config_hash,
+                'code_version': episode.code_version,
+            },
+            'metadata': episode.metadata,
+        }
+
+    def plan(self, episodes: list[EpisodeIR]) -> ExportPlan:
+        prepared, reports = self.prepare(episodes)
+        return ExportPlan(
+            format='open_h',
+            episodes=[{
+                'episode_id': ep.episode_id,
+                'task': ep.instruction,
+                'subtask_id': ep.subtask_id,
+                'n_samples': ep.n_samples,
+                'n_observations': len(ep.samples),
+                'language': {'task': ep.task_id, 'subtask': ep.subtask_id},
+            } for ep in prepared],
+            tasks=sorted({ep.instruction for ep in prepared}),
+            policy_reports=reports,
+            warnings=['Open-H mapping is a documented target sample, not yet '
+                      'validated against an official loader'],
+            profile=self.profile.to_dict(),
+        )
+
+    def export(self, episodes: list[EpisodeIR], out: Path) -> dict[str, Any]:
+        prepared, reports = self.prepare(episodes)
+        if not prepared:
+            raise ValueError('no episodes to export after applying the invalid-data policy')
+        out = Path(out)
+        out.mkdir(parents=True, exist_ok=True)
+        target = out / 'open_h_episodes.jsonl'
+        atomic_write_text(target, ''.join(
+            json.dumps(self.to_episode(episode), ensure_ascii=False, allow_nan=False) + '\n'
+            for episode in prepared))
+        return {'out': str(out), 'format': 'open_h',
+                'episodes': len(prepared), 'file': str(target),
+                'policy_reports': reports}
