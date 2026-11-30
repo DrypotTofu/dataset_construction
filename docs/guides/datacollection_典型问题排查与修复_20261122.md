@@ -274,9 +274,8 @@ DATACOLLECTION_ADS_DIR
 在 SurgDataColl 环境中：
 
 ```bash
-python tests/run_tests.py
-node tools/probes/check_frontend_state.mjs
-node tools/probes/check_ui_logic.mjs
+python -m interfaces.cli --help
+python -m interfaces.cli.hardware_preflight --full --reserve-minutes 2
 ```
 
 当前结果：Python **107/107**，两套 Node 探针均 PASS。

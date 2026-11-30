@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 _SOURCE_DIR = Path(__file__).resolve().parent.parent
+WORKSPACE_ROOT_ENV = 'DATACOLLECTION_WORKSPACE_ROOT'
 
 
 def repository_root() -> Path | None:
@@ -21,7 +22,11 @@ def source_dir() -> Path | None:
 
 
 def workspace_root() -> Path:
-    return repository_root() or Path.cwd()
+    root = repository_root()
+    if root is not None:
+        return root
+    inherited = os.environ.get(WORKSPACE_ROOT_ENV)
+    return Path(inherited).resolve() if inherited else Path.cwd()
 
 
 def config_dir() -> Path:
@@ -44,10 +49,8 @@ def default_sessions_dir() -> Path:
     return data_dir('sessions')
 
 
-def runtime_dir(*parts: str) -> Path:
-    override = os.environ.get('DATACOLLECTION_VAR_DIR')
-    root = Path(override).expanduser().resolve() if override else workspace_root() / 'var'
-    return root.joinpath(*parts)
+def log_dir(*parts: str) -> Path:
+    return workspace_root().joinpath('log', *parts)
 
 
 def data_root_key(root: Path | None) -> str:
@@ -58,12 +61,12 @@ def data_root_key(root: Path | None) -> str:
 
 
 def preview_cache_dir(root: Path) -> Path:
-    return runtime_dir('cache', 'web_preview', data_root_key(root))
+    return data_dir('cache', 'web_preview', data_root_key(root))
 
 
 def job_state_dir(root: Path | None, namespace: str) -> Path:
-    return runtime_dir('state', 'jobs', data_root_key(root), namespace)
+    return data_dir('state', 'jobs', data_root_key(root), namespace)
 
 
 def job_log_dir(root: Path | None, namespace: str) -> Path:
-    return runtime_dir('logs', 'jobs', data_root_key(root), namespace)
+    return log_dir('jobs', data_root_key(root), namespace)

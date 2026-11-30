@@ -17,11 +17,8 @@ from infrastructure.runtime_paths import config_path
 from infrastructure.acquisition.registry import create_session
 from infrastructure.acquisition.twincat.ads_compat import ADSUnavailableError
 from infrastructure.config.acquisition import load_config
+from infrastructure.config.service_logging import configure_logging
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s [%(levelname)s] %(name)s: %(message)s'
-)
 logger = logging.getLogger(__name__)
 
 
@@ -38,6 +35,7 @@ def main():
     if args.duration is not None and args.duration <= 0:
         parser.error('--duration must be positive')
 
+    configure_logging(component='acquisition')
     cfg = load_config(args.config)
     if args.name:
         cfg.session_name = args.name

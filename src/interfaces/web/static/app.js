@@ -805,7 +805,7 @@ async function loadAcqConfigs() {
   }
 }
 
-// Pure helper (unit-tested by tools/probes/check_ui_logic.mjs): pick the
+// Pick the
 // session name shown when the dialog opens.
 function sessionNameFor(previousValue, lastSuggested, suggested) {
   const prev = (previousValue || '').trim();

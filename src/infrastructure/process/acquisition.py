@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 
 from infrastructure.config.acquisition import iter_camera_sources, load_config
+from infrastructure.config.service_logging import ACQUISITION_LOG_REDIRECTED
 from infrastructure.acquisition.capture_status import read_capture_status
 from infrastructure.process.process_tree import (
     KILL_WAIT_S, WindowsProcessTree, kill_process_tree, process_group_kwargs,
@@ -408,6 +409,7 @@ def start_recording(cfg: Path, session_name: str, log_dir: Path,
     base_argv = [sys.executable, '-u', '-m', 'interfaces.cli.manual_acquisition',
                  '--config', str(cfg), '--name', session_name,
                  '--stop-file', str(stop_file)]
+    env = dict(os.environ, **{ACQUISITION_LOG_REDIRECTED: '1'})
     with log_path.open('w', encoding='utf-8') as logf:
         # stdin pipe = fail-safe stop channel; some environments (service
         # accounts, sandboxes) cannot create pipes — fall back to no stdin
@@ -416,7 +418,7 @@ def start_recording(cfg: Path, session_name: str, log_dir: Path,
             proc = subprocess.Popen(base_argv + ['--stop-on-stdin-eof'],
                                     stdin=subprocess.PIPE, stdout=logf,
                                     stderr=subprocess.STDOUT, text=True,
-                                    encoding='utf-8', errors='replace',
+                                    encoding='utf-8', errors='replace', env=env,
                                     **process_group_kwargs())
             stdin_failsafe = True
         except OSError:

@@ -27,7 +27,7 @@ goto run_web
 
 :web_failed
 echo.
-echo Web startup failed after 3 restarts. Check the error above and var/logs/web.
+echo Web startup failed after 3 restarts. Check the error above and log/web.
 pause
 
 :web_done

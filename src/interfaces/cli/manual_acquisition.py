@@ -20,12 +20,13 @@ Usage:
     python -m interfaces.cli.manual_acquisition --config config/acquisition/default.yaml
     python -m interfaces.cli.manual_acquisition --config config/acquisition/default.yaml --name my_session
     python -m interfaces.cli.manual_acquisition --config config/acquisition/default.yaml \
-        --name my_session --stop-file var/state/acquisition/stop.flag
+        --name my_session --stop-file data/state/acquisition/stop.flag
 """
 from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sys
 import threading
@@ -38,14 +39,11 @@ from application.acquisition import AcquisitionSession
 from infrastructure.acquisition.registry import create_session
 from infrastructure.acquisition.twincat.ads_compat import ADSUnavailableError
 from infrastructure.config.acquisition import load_config
+from infrastructure.config.service_logging import ACQUISITION_LOG_REDIRECTED, configure_logging
 from infrastructure.runtime_paths import config_path
 from infrastructure.process.stop_signal import StopSignal, stdin_is_tty
 
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s [%(levelname)s] %(name)s: %(message)s'
-)
 logger = logging.getLogger(__name__)
 
 
@@ -115,6 +113,11 @@ def main() -> int:
                              'enable it when stdin may be redirected from NUL)')
     args = parser.parse_args()
 
+    if os.environ.get(ACQUISITION_LOG_REDIRECTED):
+        logging.basicConfig(level=logging.INFO,
+                            format='%(asctime)s [%(levelname)s] %(name)s: %(message)s')
+    else:
+        configure_logging(component='acquisition')
     cfg = load_config(args.config)
     cfg.session_name = args.name if args.name else default_session_name()
 

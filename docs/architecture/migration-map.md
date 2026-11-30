@@ -15,7 +15,7 @@
 | configs/vocabularies/needle_passing.yaml | config/vocabularies/needle_passing.yaml |
 | configs/vocabularies/task_vocabulary.json | config/vocabularies/task_vocabulary.json |
 | configs/vocabularies/task_vocabulary.yaml | config/vocabularies/task_vocabulary.yaml |
-| make_video.py | tools/cli/make_video.py |
+| make_video.py | src/interfaces/cli/make_video.py |
 | src/datacollection/acquisition/__init__.py | src/application/acquisition/__init__.py |
 | src/datacollection/acquisition/ads_compat.py | src/infrastructure/acquisition/twincat/ads_compat.py |
 | src/datacollection/acquisition/base_source.py | src/application/acquisition/base_source.py |

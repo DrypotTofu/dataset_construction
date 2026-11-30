@@ -1,6 +1,6 @@
 # 本地 Python 文件清单
 
-路径按迁移前清点记录。旧 wheel 安装已迁到 var/tmp/wheel/legacy-install/。可移动的旧测试产物已迁到 var/tmp/tests/legacy/，受 Windows 文件占用的历史 Web 样本仍保留在原测试目录。实机脚本、SDK 副本和一次性诊断脚本作为现场证据保留。
+此清单记录上次重构前的路径。后续目录整理已清理旧试录与评审产物，并将 SDK 参考资料归入本机 data/reference/。
 
 | 路径 | 处置 |
 | --- | --- |

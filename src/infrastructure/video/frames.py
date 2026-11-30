@@ -2,7 +2,7 @@
 
 Serves alignment-row frames as downscaled JPEGs for the web frontend
 (canvas frame-index rendering + whole-session preload). Encoded JPEGs are
-written through to a per-session DISK cache (var/cache/web_preview), so a session
+written through to a per-session DISK cache (data/cache/web_preview), so a session
 is encoded exactly once: every later request (playback, seek, preload) is a
 fast disk read of a small JPEG instead of a full PNG decode.
 
@@ -180,7 +180,8 @@ class PreloadRegistry:
             j = {'running': True, 'current': 0,
                  'total': total * len(cams), 'cams': cams,
                  'segment': 0, 'segments': segments, 'error': None, 'cache': cache,
-                 'log_path': cache / 'preload.log', 'cancel': threading.Event()}
+                 'log_path': runtime_paths.log_dir(
+                     'web', 'preload', runtime_paths.data_root_key(cache), 'preload.log'), 'cancel': threading.Event()}
             self._jobs[session] = j
         _append_preload_log(j, f'开始预加载：{total} 行 × {len(cams)} 路，缓存目录 {cache}')
         threading.Thread(target=self._run, args=(grid, cache, j, widths),

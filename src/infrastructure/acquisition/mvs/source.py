@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from infrastructure.acquisition.camera_process import CameraProcessConfig, CameraProcessSource
-from infrastructure.runtime_paths import runtime_dir
+from infrastructure.runtime_paths import log_dir
 
 
 @dataclass
@@ -24,7 +24,7 @@ class MVSCameraProcessSource(CameraProcessSource):
     WORKER_MODULE = 'infrastructure.acquisition.mvs.mvs_camera_worker'
 
     def _worker_directory(self) -> Path:
-        return runtime_dir('logs', 'mvs')
+        return log_dir('mvs')
 
     def _extra_worker_args(self) -> list[str]:
         args = ['--ip-address', self.config.ip_address,

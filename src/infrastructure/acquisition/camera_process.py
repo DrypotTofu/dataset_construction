@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -14,7 +13,8 @@ from typing import Any
 from application.acquisition.base_source import DataSource, UnifiedTimestamp
 from domain.acquisition_naming import source_output_name
 from infrastructure.runtime_paths import (
-    data_root_key, default_sessions_dir, runtime_dir, source_dir,
+    WORKSPACE_ROOT_ENV, data_root_key, default_sessions_dir, log_dir, source_dir,
+    workspace_root,
 )
 
 logger = logging.getLogger(__name__)
@@ -178,6 +178,7 @@ class CameraProcessSource(DataSource):
             if source is not None:
                 paths.insert(0, str(source))
             env = dict(os.environ, PYTHONPATH=os.pathsep.join(dict.fromkeys(paths)))
+            env[WORKSPACE_ROOT_ENV] = str(workspace_root())
         self._open_worker_log()
         out_target = self._log_file if self._log_file is not None else subprocess.DEVNULL
         try:
@@ -249,7 +250,7 @@ class CameraProcessSource(DataSource):
         return self._process.poll() if self._process is not None else getattr(self, '_worker_exit_code', None)
 
     def _relay_worker_log(self, tail_lines: int = 40) -> None:
-        """Log the worker's own output (kept in <out_dir>/worker.log)."""
+        """Relay the tail of the centrally stored worker log."""
         path = getattr(self, '_worker_log', None)
         if path is None or not Path(path).exists():
             return
@@ -269,34 +270,19 @@ class CameraProcessSource(DataSource):
             except OSError:
                 pass
             self._log_file = None
-            mirror = self._out_dir / 'worker.log'
-            if self._worker_log != mirror and not mirror.exists():
-                try:
-                    shutil.copyfile(self._worker_log, mirror)
-                except OSError:
-                    logger.warning('Could not save the session log %s', mirror, exc_info=True)
 
     def _open_worker_log(self) -> None:
-        session_log = self._out_dir / 'worker.log'
-        central_log = runtime_dir(
-            'logs', 'acquisition', 'workers', data_root_key(self._out_dir.parent),
+        path = log_dir(
+            'acquisition', 'workers', data_root_key(self._out_dir.parent),
             self._out_dir.name, 'worker.log')
         self._worker_log = self._log_file = None
-        for path in (central_log, session_log):
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                self._log_file = path.open('w', encoding='utf-8')
-            except OSError:
-                continue
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._log_file = path.open('w', encoding='utf-8')
+        except OSError:
+            logger.warning('Could not open worker log %s', path, exc_info=True)
+        else:
             self._worker_log = path
-            if path != session_log:
-                try:
-                    session_log.hardlink_to(path)
-                except OSError:
-                    # A recording drive can be separate from the runtime drive.
-                    # Copy the log there once the worker has closed it.
-                    pass
-            return
 
     def _wait_for_ready(self) -> None:
         """Block until the worker signals it has captured the first frame.

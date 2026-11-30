@@ -2,22 +2,80 @@
 
 ## Project layout
 
-- `src/domain/` contains models and pure rules. Keep filesystem calls, SDKs,
-  UI modules, and application imports out of this layer.
-- `src/application/` coordinates acquisition, alignment, annotation, Episode
-  building, review, calibration, and export. Application code imports domain
-  contracts and accepts adapter dependencies through its own ports. Wire the
-  concrete implementations in infrastructure or at an entry point.
-- `src/infrastructure/` contains SDK adapters, runtime paths, video, persistence,
-  process control, and dataset format implementations.
-- `src/interfaces/` contains FastAPI and the command-line entry points.
-- `config/` is the editable configuration tree. The wheel build snapshots it
-  into `resources/configs/`. Resolve product paths with
-  `infrastructure.runtime_paths`.
-- `tools/` holds manually run utilities. `tests/run_tests.py` runs deterministic
-  tests, with hardware tests opt-in.
-- `data/` contains recordings and outputs. `var/` holds local logs, state,
-  caches, and scratch files.
+### Source code
+
+- `src/domain/` holds the session, stream, annotation, Episode, and quality
+  models. `alignment/` holds timestamp matching and clock fitting, and
+  `kinematics/` holds transforms and forward kinematics. Keep this layer
+  independent of filesystem operations, SDKs, and the other project layers.
+- `src/application/` orchestrates use cases. `acquisition/` manages recording
+  sessions and defines the data-source contract. `alignment/`, `review/`,
+  `annotation/`, `episode/`, and `export/` coordinate the dataset workflow.
+  `analysis/`, `calibration/`, and `jobs/` hold analysis, calibration, and
+  background task logic. Application code depends on domain contracts and its
+  own ports. Wire concrete adapters in infrastructure or at an entry point.
+- `src/infrastructure/` implements integrations. `acquisition/` contains HWS,
+  MVS, TwinCAT, and offline reserved-arm adapters, plus camera workers and
+  preflight checks. `config/` loads settings and profiles, `persistence/` reads
+  and writes session and task artifacts, `video/` handles frame and video I/O,
+  `process/` runs recording and background jobs, and `exporters/` implements
+  LeRobot and Open-H. `runtime_paths.py` resolves source and installed paths.
+- `src/interfaces/cli/` exposes the unified CLI, standalone capture and
+  processing commands, and project-specific maintenance commands such as
+  hardware preflight, LeRobot round-trip verification, and video composition.
+  `src/interfaces/web/` contains the FastAPI app and launcher, API routers in
+  `routers/`, and browser assets in `static/`.
+- `src/resources/` is the package for bundled resources. The build hook copies
+  YAML and JSON from `config/` into the wheel's `resources/configs/`. Edit
+  templates under `config/` and resolve them with
+  `infrastructure.runtime_paths.config_path()`.
+
+### Repository files
+
+- `config/acquisition/` holds the production YAML and hardware examples.
+  `config/processing/` holds alignment and cleanup parameters.
+  `config/exporters/` holds LeRobot profiles. `config/vocabularies/` holds
+  annotation vocabularies and archived versions. [Configuration index](config/README.md)
+- `docs/architecture/` explains module boundaries and records migrations.
+  `docs/guides/` covers acquisition, runtime paths, and troubleshooting.
+  `docs/reference/` contains annotation and kinematics references.
+  `docs/reports/` and `docs/archive/` preserve reports and historical material.
+  [Documentation index](docs/README.md)
+- `tools/` is flat. It contains the `build_py.py` wheel build hook, Windows
+  network and camera inventory scripts, and their README. Put commands that
+  use project code under `src/interfaces/cli/`. The repository has no
+  `tests/` directory. [Tool index](tools/README.md)
+- `run_acquisition.py` and `start_web_platform.bat` are the root recording and
+  Web entry points. `pyproject.toml` configures packaging, package data and
+  installed commands. `environment.yml` defines the Conda environment and
+  `requirements.txt` lists dependencies for pip installation. `.gitignore`
+  excludes generated and machine-local files.
+
+### Local files
+
+Git ignores `data/`, `log/`, and `var/`. Create runtime directories on demand.
+
+- `data/sessions/` is the default location for recordings and their derived
+  artifacts. `data/calibrations/` holds default calibration output.
+  `data/state/` holds Web settings, stop markers, and job state.
+  `data/cache/` holds generated previews. `data/reference/` holds local SDK
+  reference copies.
+- `log/` holds project runtime logs. Use `log_dir()` for Web, acquisition,
+  worker, job, diagnostics, and process-level MVS logs. The vendor's Windows
+  logging service has its own machine-level configuration. [Runtime guide](docs/guides/runtime.md)
+- `var/tmp/` holds Agent scratch files. Keep runtime state, caches, and logs in
+  their respective directories above.
+
+## What to update when making changes
+
+| Change | Related files and checks |
+| --- | --- |
+| Root layout, module moves, or public commands | Update the structure and examples in `README.md` and this file. Record renamed public paths in `docs/architecture/migration-map.md` and update the affected guide or tool index. |
+| Device sources, YAML fields, or timestamp semantics | Check the source registry, domain config rules, YAML loader, default YAML and affected examples. Update `docs/guides/acquisition.md` and check the relevant hardware preflight or offline acquisition entry point. |
+| Session layout, artifact format, or export contract | Update the affected producers and readers together, including Web, CLI and exporters where applicable. Verify an existing session remains readable and document new or migrated output paths in the relevant guide. |
+| Default configuration, dependencies, or wheel assets | Edit templates under `config/`. For dependency or packaging changes, update `pyproject.toml`, `environment.yml`, and `requirements.txt` as applicable. Check that the installed wheel contains the affected config or Web assets and exposes the documented commands. |
+| State, cache, or log locations | Update `src/infrastructure/runtime_paths.py`, its consumers, `.gitignore` and `docs/guides/runtime.md` as applicable. Check paths from both the source checkout and the installed wheel, including worker subprocesses. |
+| Web entry point or launcher | Update the launch instructions in `README.md` and `docs/guides/runtime.md`. Verify the Windows launcher and its log hints. Save batch files as GBK with CRLF. |
 
 ## Environment
 
@@ -28,13 +86,12 @@ Use `python -m pip install -e . --no-deps` to install the top-level packages.
 
 `run_acquisition.py` delegates to `interfaces.cli.acquisition`. Implement new
 sources under `infrastructure.acquisition`, subclass
-`application.acquisition.base_source.DataSource`, and register the source and
-any writer in `infrastructure.acquisition.registry`. The YAML loader and
-session layout helpers live in `infrastructure.config.acquisition` and
+`application.acquisition.base_source.DataSource`, and add its builder to
+`SOURCE_BUILDERS` in `infrastructure.acquisition.registry`. For a source that
+needs a separate writer, register it in `WRITER_FACTORIES`. The YAML loader
+and session layout helpers live in `infrastructure.config.acquisition` and
 `infrastructure.persistence.session_layout`.
 
 HWS selects by `device_name`. MVS selects by `ip_address`. Each camera uses a
 distinct `stream_id`. Omitting an MVS `fps` leaves the device setting intact.
-The alignment grid is configured separately. See [the acquisition guide](docs/guides/acquisition.md).
-
-Use GBK with CRLF for Windows batch launchers.
+The alignment grid is configured separately. [Acquisition guide](docs/guides/acquisition.md)

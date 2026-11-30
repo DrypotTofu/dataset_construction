@@ -46,6 +46,7 @@ __pycache__/
 Thumbs.db
 
 # Logs
+/log/
 *.log
 
 # Conda

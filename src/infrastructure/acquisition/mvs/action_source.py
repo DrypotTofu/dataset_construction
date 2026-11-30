@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from infrastructure.acquisition.camera_process import CameraProcessConfig, CameraProcessSource
-from infrastructure.runtime_paths import runtime_dir
+from infrastructure.runtime_paths import log_dir
 
 
 @dataclass
@@ -28,7 +28,7 @@ class MVSActionCameraProcessSource(CameraProcessSource):
     WORKER_MODULE = 'infrastructure.acquisition.mvs.mvs_action_camera_worker'
 
     def _worker_directory(self) -> Path:
-        return runtime_dir('logs', 'mvs')
+        return log_dir('mvs')
 
     @property
     def device_selector(self) -> str:

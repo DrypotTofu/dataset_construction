@@ -13,7 +13,7 @@ class BuildPy(build_py):
         )
 
     def get_source_files(self):
-        return [*super().get_source_files(), 'tools/packaging/build_py.py',
+        return [*super().get_source_files(), 'tools/build_py.py',
                 *(str(path) for path in self._configs())]
 
     def run(self):

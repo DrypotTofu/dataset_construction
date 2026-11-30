@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from domain.acquisition_time import host_realtime_ns
-from infrastructure.runtime_paths import runtime_dir
+from infrastructure.runtime_paths import log_dir
 
 logger = logging.getLogger(__name__)
 _mvs_dll_handle = None
@@ -105,7 +105,7 @@ def _configure_sdk_log_path(sdk) -> None:
     # In that case the service uses its own machine-wide Path.ini settings.
     if not hasattr(sdk.MvCamera, 'MV_CC_SetSDKLogPath'):
         return
-    directory = runtime_dir('logs', 'mvs')
+    directory = log_dir('mvs')
     try:
         directory.mkdir(parents=True, exist_ok=True)
         check(sdk.MvCamera().MV_CC_SetSDKLogPath(str(directory)), 'set SDK log path')

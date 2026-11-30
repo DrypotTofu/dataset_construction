@@ -1,6 +1,6 @@
 # SDK 采集与时间戳
 
-生产入口提供两份四路配置：`config/acquisition/default.yaml`（四路均为 1280×720、30 FPS）和 `config/acquisition/examples/endoscope_1080p30.yaml`（双目为 1920×1080、30 FPS，两路腕机为 1280×720、30 FPS）。`config/acquisition/examples/endoscope_only_1080p30.yaml` 的视频仅采集双目内窥镜，两路均为 1920×1080、30 FPS，不包含腕机，但包含 TwinCAT 机器人状态。HWS 用设备名称标识左右目，MVS 用相机 IP 标识 Arm1 和 Arm3。两个内窥镜视频流共享 `stereo_group: endoscope`，可以联动校正，腕机独立。每个流的采集进程写自己的 `metadata.csv` 和 `worker.log`。启动就绪要求该路图像和对应元数据已经写出。同名会话的目录无法重新打开用于录制。
+生产入口提供两份四路配置：`config/acquisition/default.yaml`（四路均为 1280×720、30 FPS）和 `config/acquisition/examples/endoscope_1080p30.yaml`（双目为 1920×1080、30 FPS，两路腕机为 1280×720、30 FPS）。`config/acquisition/examples/endoscope_only_1080p30.yaml` 的视频仅采集双目内窥镜，两路均为 1920×1080、30 FPS，不包含腕机，但包含 TwinCAT 机器人状态。HWS 用设备名称标识左右目，MVS 用相机 IP 标识 Arm1 和 Arm3。两个内窥镜视频流共享 `stereo_group: endoscope`，可以联动校正，腕机独立。每个流的采集进程把 `metadata.csv` 写入会话目录，worker 日志集中在 `log/acquisition/workers/`。启动就绪要求该路图像和对应元数据已经写出。同名会话的目录无法重新打开用于录制。
 
 ```text
 session/

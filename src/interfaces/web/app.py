@@ -36,7 +36,7 @@ from infrastructure.config.acquisition import (
 )
 from infrastructure.acquisition.live_preview import latest_preview_path
 from infrastructure.persistence.atomic_io import atomic_write_json, sha256_json
-from infrastructure.runtime_paths import config_path, repository_root, runtime_dir, workspace_root
+from infrastructure.runtime_paths import config_path, data_dir, log_dir, repository_root, workspace_root
 from application.review.session_metadata import DEFAULT_TEMPLATE, TASK_TYPES
 from infrastructure.persistence import fs_browse
 from application.acquisition.control import AcquisitionNotReady
@@ -78,7 +78,7 @@ DEFAULT_PORT = 8765
 # configs appear without editing or restarting the Web application.
 ACQ_CONFIG_DIR = config_path('acquisition')
 WEB_LAUNCHER = REPO_ROOT / 'start_web_platform.bat'
-ACQ_STOP_DIR = runtime_dir('state', 'acquisition')
+ACQ_STOP_DIR = data_dir('state', 'acquisition')
 
 
 def _scan_acquisition_configs() -> tuple[list[Path], list[dict]]:
@@ -434,7 +434,7 @@ def create_app(index: SessionIndex | None = None,
         p = _resolve_config(body.config)
         try:
             return _acquisition.start(
-                p, body.name, runtime_dir('logs', 'acquisition'), ACQ_STOP_DIR, body.reserve_minutes)
+                p, body.name, log_dir('acquisition'), ACQ_STOP_DIR, body.reserve_minutes)
         except AcquisitionNotReady as e:
             ads = next((c for c in e.report['checks']
                         if c.get('code') == 'ads_unavailable'), None)
@@ -628,7 +628,7 @@ def create_app(index: SessionIndex | None = None,
     def preload_session(name: str):
         """Start background whole-session preview preload (idempotent);
         progress via GET /api/sessions/{name}/preload/status. Encoded JPEGs
-        land in var/cache/web_preview, so the session only needs encoding once."""
+        land in data/cache/web_preview, so the session only needs encoding once."""
         try:
             with index.mutation_lock:
                 return _PRELOAD_REGISTRY.start(frames, name)
