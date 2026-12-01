@@ -15,6 +15,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
+from domain.paths import session_relative_path
+
 SIDES = frozenset({'left', 'right'})
 IMAGE_MODALITIES = frozenset({'image', 'video', 'depth'})
 #: Well-known roles; the contract stays extensible (a new rig may invent new
@@ -115,6 +117,10 @@ class StreamSpec:
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
                 raise StreamSpecError(f'{name} must be a non-empty string')
+        try:
+            session_relative_path(self.path)
+        except ValueError as exc:
+            raise StreamSpecError(f'{self.stream_id}: {exc}') from exc
         if self.side is not None:
             if self.side not in SIDES:
                 raise StreamSpecError(
@@ -150,9 +156,9 @@ class StreamSpec:
             raise StreamSpecError(f'{self.stream_id}: metadata must be a dict')
         if not isinstance(self.quality_flags, (list, tuple)):
             raise StreamSpecError(f'{self.stream_id}: quality_flags must be a sequence')
-        if not isinstance(self.quality_flags, tuple):
-            object.__setattr__(self, 'quality_flags',
-                               tuple(str(f) for f in self.quality_flags))
+        if any(not isinstance(flag, str) or not flag for flag in self.quality_flags):
+            raise StreamSpecError(f'{self.stream_id}: quality_flags must contain non-empty strings')
+        object.__setattr__(self, 'quality_flags', tuple(self.quality_flags))
 
     # -- serialisation ----------------------------------------------------
     def to_dict(self) -> dict[str, Any]:
@@ -189,13 +195,18 @@ class StreamSpec:
             raise StreamSpecError(f'StreamSpec expects an object, got {type(data)!r}')
         raw = dict(data)
         # Accept the plan's ``id`` spelling as an alias of ``stream_id``.
-        if 'id' in raw and 'stream_id' not in raw:
-            raw['stream_id'] = raw.pop('id')
+        if 'id' in raw:
+            alias = raw.pop('id')
+            if raw.setdefault('stream_id', alias) != alias:
+                raise StreamSpecError('id and stream_id disagree')
         known = {f.name for f in cls.__dataclass_fields__.values()}  # type: ignore[attr-defined]
         unknown = set(raw) - known
         if unknown and strict:
             raise StreamSpecError(f'unknown stream fields: {sorted(unknown)}')
         flags = raw.get('quality_flags')
+        metadata = raw.get('metadata')
+        if metadata is not None and not isinstance(metadata, dict):
+            raise StreamSpecError('metadata must be a mapping')
         missing = {'stream_id', 'modality', 'role'} - raw.keys()
         if missing:
             raise StreamSpecError(f'missing stream fields: {sorted(missing)}')
@@ -217,5 +228,5 @@ class StreamSpec:
             robot_profile=raw.get('robot_profile'),
             calibration_ref=raw.get('calibration_ref'),
             quality_flags=() if flags is None else flags,
-            metadata=dict(raw.get('metadata') or {}),
+            metadata=deepcopy(metadata) if metadata is not None else {},
         )

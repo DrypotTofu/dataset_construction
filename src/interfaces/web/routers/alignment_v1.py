@@ -21,7 +21,7 @@ from infrastructure.persistence.alignment_inputs import load_camera_track
 from infrastructure.persistence.alignment_revisions import RevisionConflict, RevisionError
 from infrastructure.config.profiles import build_effective_profile
 from domain.adjustments import AdjustmentError, StereoLockedError
-from infrastructure.persistence.atomic_io import sha256_json
+from domain.fingerprints import sha256_json
 from infrastructure.process.job_execution import run_operation
 from infrastructure.persistence.lineage import read_stale
 from infrastructure.video.frames import FrameService
@@ -40,15 +40,11 @@ class AdjustmentIn(BaseModel):
     target_robot_timestamp_ns: int
     window_ns: int | None = Field(default=None, ge=1, le=60_000_000_000)
     anchor_targets: list[tuple[str, int]] = Field(default_factory=list, max_length=16)
-    allow_individual_stereo_adjustment: bool = False
+    allow_individual_stereo_adjustment: bool | None = None
     reason: str = 'manual visual synchronization'
     created_by: str = 'operator'
     workbench_key: str | None = None
     preview_proof: str | None = None
-
-
-class RevisionIn(BaseModel):
-    revision: int = Field(ge=1)
 
 
 class PreviewFrameIn(BaseModel):
@@ -95,9 +91,7 @@ def create_router(index, profile=None) -> APIRouter:
                 target_robot_timestamp_ns=body.target_robot_timestamp_ns,
                 base_revision=body.base_revision,
                 group_id=body.group_id,
-                allow_individual_stereo_adjustment=(
-                    body.allow_individual_stereo_adjustment
-                    or None),
+                allow_individual_stereo_adjustment=body.allow_individual_stereo_adjustment,
                 reason=body.reason,
                 created_by=body.created_by,
                 stage=body.stage)
@@ -201,7 +195,7 @@ def create_router(index, profile=None) -> APIRouter:
             raise HTTPException(422, {'error': str(exc)}) from exc
         payload = result.to_dict()
         payload['delta_ms'] = result.delta_ns / 1_000_000
-        drop = adjuster.profile.get('alignment', 'manual', 'max_coverage_drop')
+        drop = adjuster.profile.get('alignment', 'manual', 'max_coverage_drop', default=0.1)
         payload['can_apply'] = result.coverage_after > 0 and (
             result.coverage_after >= result.coverage_before - drop)
         payload['reference_timestamp_ns'] = str(result.frame['after']['timeline_timestamp_ns'])
@@ -229,8 +223,9 @@ def create_router(index, profile=None) -> APIRouter:
                     f'--operator={body.created_by}']
             if body.group_id is not None:
                 argv += ['--group', body.group_id]
-            if body.allow_individual_stereo_adjustment:
-                argv += ['--allow-individual-stereo']
+            if body.allow_individual_stereo_adjustment is not None:
+                argv += ['--allow-individual-stereo' if body.allow_individual_stereo_adjustment
+                         else '--no-allow-individual-stereo']
             if not activate:
                 argv += ['--no-activate']
             key = sha256_json({'argv': argv, 'profile': adjuster.config_hash,
@@ -251,6 +246,8 @@ def create_router(index, profile=None) -> APIRouter:
                           body.model_dump(), key=None,
                           config_hash=adjuster.config_hash,
                           code_version=adjuster.code_version, operation=rebuild)
+            if not result:
+                raise HTTPException(409, 'alignment revision was not rebuilt; reload job status')
             info = result[0]
         except RevisionConflict as exc:
             raise HTTPException(409, {'error': str(exc),
@@ -273,7 +270,7 @@ def create_router(index, profile=None) -> APIRouter:
         except RevisionError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {'revision': info.revision if info else 0,
-                'activated': True, 'quality_ok': True}
+                'activated': True, 'quality_ok': info.quality_ok if info else True}
 
     @router.delete('/sessions/{name}/alignment/revisions/{revision}')
     def delete_failed(name: str, revision: int):

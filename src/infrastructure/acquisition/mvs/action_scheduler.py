@@ -19,8 +19,8 @@ class PeriodicActionSchedule:
     phase_ns: int = 0
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.fps) or self.fps <= 0:
-            raise ValueError('trigger fps must be positive and finite')
+        if not math.isfinite(self.fps) or not 0 < self.fps <= 1_000_000_000:
+            raise ValueError('trigger fps must produce distinct nanosecond ticks')
         if self.phase_ns < 0 or self.phase_ns >= self.period_ns:
             raise ValueError('trigger phase must be within one trigger period')
 
@@ -34,8 +34,8 @@ class PeriodicActionSchedule:
     def first_after(self, now_ns: int) -> tuple[int, int]:
         cycle = max(0, math.ceil((int(now_ns) - self.origin_ns - self.phase_ns)
                                  / self.period_ns))
-        scheduled = self.tick(cycle)
-        if scheduled < now_ns:
+        while cycle > 0 and self.tick(cycle - 1) >= now_ns:
+            cycle -= 1
+        while self.tick(cycle) < now_ns:
             cycle += 1
-            scheduled = self.tick(cycle)
-        return cycle, scheduled
+        return cycle, self.tick(cycle)

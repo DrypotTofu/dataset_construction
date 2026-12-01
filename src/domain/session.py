@@ -54,9 +54,12 @@ class SessionManifest:
             ref = next((s for s in self.streams if s.modality == 'robot_state'), None)
             ref = ref or self.streams[0]
             self.reference_stream_id = ref.stream_id
-        elif self.reference_stream_id not in seen:
+        elif not isinstance(self.reference_stream_id, str) or self.reference_stream_id not in seen:
             raise ManifestError(
                 f'reference_stream_id {self.reference_stream_id!r} not in streams')
+        for name in ('source_schema', 'created_at'):
+            if not isinstance(getattr(self, name), str):
+                raise ManifestError(f'{name} must be a string')
         if not isinstance(self.notes, dict):
             raise ManifestError('notes must be a dict')
 
@@ -169,8 +172,8 @@ class SessionManifest:
             streams=streams,
             schema_version=version,
             reference_stream_id=data.get('reference_stream_id'),
-            source_schema=str(data.get('source_schema') or cls.source_schema),
-            created_at=str(data.get('created_at') or ''),
+            source_schema=cls.source_schema if data.get('source_schema') is None else data['source_schema'],
+            created_at='' if data.get('created_at') is None else data['created_at'],
             notes=dict(notes) if notes is not None else {},
         )
 

@@ -1,25 +1,10 @@
-"""One authoritative definition of "this directory is a usable session".
-
-Historically the Web platform only recognised the legacy
-``camera_anchor_alignment/camera_anchor_alignment.csv`` file.  Versioned
-sessions keep their grid under ``alignment/`` instead, so the data-root picker
-(``fs_browse``), the session index and the delete preview disagreed: the picker
-reported "0 sessions" while the sidebar listed one.  Both layers now call this
-module.
-
-A session is "usable" when it has *any* alignment grid:
-
-* legacy CSV (v1 sessions);
-* ``alignment/current.json`` -> ``alignment/revisions/vNNNN/grid.csv``;
-* ``alignment/auto/grid.csv`` (automatic baseline, no manual revision yet);
-* any ``alignment/revisions/v*/grid.csv`` when the pointer is missing.
-"""
+"""Recognize recorded sessions and resolve their versioned alignment grids."""
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-from infrastructure.persistence import session_layout as sl
+from infrastructure.persistence.session_layout import find_per_arm_robot_pose_csvs
 
 ALIGNMENT_DIRNAME = 'alignment'
 CURRENT_JSON = 'current.json'
@@ -49,7 +34,7 @@ def revision_grid(session: Path, revision: int) -> Path:
     return session / ALIGNMENT_DIRNAME / 'revisions' / f'v{revision:04d}' / 'grid.csv'
 
 
-def versioned_grid(session: Path) -> Path | None:
+def versioned_grid(session: str | Path) -> Path | None:
     """Current revision grid, automatic grid, or newest existing revision."""
     session = Path(session)
     current = _read_current_revision(session)
@@ -69,25 +54,6 @@ def versioned_grid(session: Path) -> Path | None:
     return None
 
 
-def alignment_location(session: str | Path) -> Path | None:
-    """Current versioned grid, legacy CSV, or ``None`` when unaligned.
-
-    A v2 session may retain its original legacy CSV after materializing a new
-    automatic grid. Prefer the versioned result so its stream-specific columns
-    and revision metadata cannot be shadowed by that stale legacy file.
-    """
-    session = Path(session)
-    versioned = versioned_grid(session)
-    if versioned is not None:
-        return versioned
-    legacy = sl.alignment_path(session)
-    return legacy if legacy.is_file() else None
-
-
-def has_alignment(session: str | Path) -> bool:
-    return alignment_location(session) is not None
-
-
 def is_recorded_session(session: str | Path) -> bool:
     """A recorded session directory, even if alignment has not run yet.
 
@@ -97,25 +63,14 @@ def is_recorded_session(session: str | Path) -> bool:
     path = Path(session)
     if not path.is_dir():
         return False
-    if has_alignment(path):
-        return True
-    if (path / 'session.json').is_file() or (path / 'robot_pose').is_dir():
-        return True
-    try:
-        return any((child / 'metadata.csv').is_file()
-                   for child in path.iterdir() if child.is_dir())
-    except OSError:
-        return False
+    return ((path / 'session.json').is_file()
+            or versioned_grid(path) is not None
+            or bool(find_per_arm_robot_pose_csvs(path)))
 
 
 def looks_like_session(session: str | Path) -> bool:
-    """True for aligned legacy/versioned sessions *and* recorded unaligned ones.
+    """True for recorded sessions, including sessions awaiting alignment.
 
     This is the single predicate used by ``fs_browse`` and ``SessionIndex``.
     """
     return is_recorded_session(session)
-
-
-def alignment_revision(session: str | Path) -> int:
-    """Active manual revision; 0 means the automatic baseline."""
-    return _read_current_revision(Path(session)) or 0

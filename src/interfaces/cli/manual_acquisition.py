@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import os
 import signal
 import sys
@@ -59,8 +60,7 @@ def wait_for_enter(prompt: str, stop_event: threading.Event | None = None) -> No
     recording loop can exit gracefully.
     """
     if stop_event is None:
-        # The constructed session already installed its recording shutdown
-        # handlers. While awaiting START, Ctrl+C/Ctrl+Break should cancel input.
+        # While awaiting START, Ctrl+C/Ctrl+Break should cancel input.
         signals = [signal.SIGINT]
         if sys.platform == 'win32':
             signals.append(signal.SIGBREAK)
@@ -88,11 +88,7 @@ def print_status(session: AcquisitionSession, stop_event: threading.Event,
         samples = status.get('samples_written', {})
         parts = [f'{name}={count}' for name, count in sorted(samples.items())]
         print(f'  [recording] {" ".join(parts)}', flush=True)
-        # Sleep in small chunks so we react quickly to stop_event.
-        for _ in range(int(interval_s * 2)):
-            if stop_event.is_set():
-                break
-            time.sleep(0.5)
+        stop_event.wait(interval_s)
 
 
 def main() -> int:
@@ -112,6 +108,8 @@ def main() -> int:
                              'controller that holds an open stdin pipe; do NOT '
                              'enable it when stdin may be redirected from NUL)')
     args = parser.parse_args()
+    if not math.isfinite(args.status_interval) or args.status_interval <= 0:
+        parser.error('--status-interval must be positive and finite')
 
     if os.environ.get(ACQUISITION_LOG_REDIRECTED):
         logging.basicConfig(level=logging.INFO,
@@ -180,50 +178,68 @@ def main() -> int:
         stop_event.set()
         logger.error('Acquisition did not start: %s', exc)
         return 1
-    started_at = time.time()
-    print(f'=== ACQ RECORDING STARTED name={session.session_name} '
-          f"dir={session.session_dir} t={datetime.now().isoformat(timespec='seconds')}",
-          flush=True)
-
-    # Status printer.
-    status_thread = threading.Thread(
-        target=print_status,
-        args=(session, stop_event, args.status_interval),
-        name='status-printer',
-        daemon=True,
-    )
-    status_thread.start()
-
-    if args.stop_file:
-        print(f'\nRecording. Stop by creating {args.stop_file} '
-              f'(or close stdin / Ctrl-C).', flush=True)
-    else:
-        print('\nRecording started. Press Enter to stop.')
+    started_at = time.monotonic()
+    status_thread = None
+    stop_error = None
+    reason = 'user/enter'
     try:
-        while not stop_event.is_set() and not session.failed_sources():
-            time.sleep(0.1)
+        print(f'=== ACQ RECORDING STARTED name={session.session_name} '
+              f"dir={session.session_dir} t={datetime.now().isoformat(timespec='seconds')}",
+              flush=True)
+        status_thread = threading.Thread(
+            target=print_status, args=(session, stop_event, args.status_interval),
+            name='status-printer', daemon=True,
+        )
+        status_thread.start()
+        if args.stop_file:
+            options = ' or close stdin' if args.stop_on_stdin_eof else ''
+            print(f'\nRecording. Stop by creating {args.stop_file}{options} or Ctrl-C.', flush=True)
+        else:
+            print('\nRecording started. Press Enter to stop.')
+        while not stop_event.wait(0.1):
+            if session.failed_sources():
+                reason = 'source_failure'
+                break
+        if signal_ and signal_.reason:
+            reason = signal_.reason
+        elif args.stop_file and reason == 'user/enter':
+            reason = 'controller_stop'
     except KeyboardInterrupt:
+        reason = 'keyboard_interrupt'
         print('\nInterrupted by user.', flush=True)
+    except Exception as exc:
+        reason = 'control_failure'
+        stop_error = exc
+        logger.exception('Recording control failed')
     finally:
+        elapsed = time.monotonic() - started_at
         stop_event.set()
-        session.stop(timeout=30.0)
-        if input_thread is not None:
-            input_thread.join(timeout=1.0)
-        status_thread.join(timeout=1.0)
-        if signal_ is not None:
-            signal_.join(timeout_s=1.0)
+        try:
+            session.stop(timeout=30.0)
+        except Exception as exc:
+            stop_error = stop_error or exc
+            logger.exception('Acquisition shutdown failed')
+        finally:
+            if input_thread is not None:
+                input_thread.join(timeout=1.0)
+            if status_thread is not None and status_thread.ident is not None:
+                status_thread.join(timeout=1.0)
+            if signal_ is not None:
+                signal_.join(timeout_s=1.0)
 
-    elapsed = time.time() - started_at
     status = session.get_status()
     samples = status.get('samples_written', {})
-    print(f'=== ACQ RECORDING STOPPED reason={signal_.reason if signal_ else "user/enter"}'
-          f' elapsed={elapsed:.1f}s', flush=True)
+    outcome = 'error' if stop_error or session.failed_sources() else 'ok'
+    print(f'=== ACQ RECORDING STOPPED reason={reason} elapsed={elapsed:.1f}s status={outcome}',
+          flush=True)
     print('\n' + '=' * 70)
     print(f'Session stopped. Data saved to: {session.session_dir}')
     print('=' * 70)
     print(f'=== ACQ DONE dir={session.session_dir} '
           f'samples={" ".join(f"{k}={v}" for k, v in sorted(samples.items()))}',
           flush=True)
+    if stop_error is not None:
+        return 1
     if failed := session.failed_sources():
         logger.error('Capture failed: %s', ', '.join(failed))
         return 1

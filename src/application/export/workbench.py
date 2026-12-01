@@ -266,27 +266,23 @@ class DatasetWorkbench:
 
     def cleaning_status(self) -> dict:
         record = self.cleaning_record
-        if record is not None:
-            return {'key': sha256_json(record), 'revision': record['revision'],
-                    'ready': record['alignment_key'] == self.alignment_key}
-        # A saved workbench document from the combined workflow already records its cuts.
-        doc = self.document
-        ready = bool(doc and doc.vocabulary_lock and doc.alignment_review_key == self.alignment_key)
-        return {'key': None, 'revision': 0, 'ready': ready}
-
-    def _cleaning_fields(self, document: AnnotationDocument) -> dict:
-        source = self.cleaning_record or document.to_dict()
-        return {field: source[field] for field in _CLEANING_FIELDS if field in source}
+        if record is None:
+            return {'key': None, 'revision': 0, 'ready': False}
+        return {'key': sha256_json(record), 'revision': record['revision'],
+                'ready': record['alignment_key'] == self.alignment_key}
 
     def with_cleaning(self, document: AnnotationDocument | None) -> AnnotationDocument:
-        doc = document or AnnotationDocument('robot-reference-v1', status='draft')
-        return AnnotationDocument.from_dict({**doc.to_dict(), **self._cleaning_fields(doc)})
+        doc = document or AnnotationDocument(self.timeline.reference_timeline_id, status='draft')
+        fields = doc.to_dict()
+        record = self.cleaning_record or {}
+        for field in _CLEANING_FIELDS:
+            fields.pop(field, None)
+            if field in record:
+                fields[field] = record[field]
+        return AnnotationDocument.from_dict(fields)
 
     def cleaning_editor(self) -> dict:
-        blank = AnnotationDocument(self.timeline.reference_timeline_id, status='draft')
-        doc = AnnotationDocument.from_dict({
-            **blank.to_dict(), **self._cleaning_fields(self.document or blank),
-        })
+        doc = self.with_cleaning(None)
         return {'document': document_payload(doc, True), 'cleaning': self.cleaning_status(),
                 'boundaries': [str(value) for value in (*self.timestamps, self.timeline.time_range().end_ns)],
                 'spec': self.spec.to_dict(), 'suggestions': self.static_suggestions()}
@@ -338,8 +334,7 @@ class DatasetWorkbench:
                     and (doc.cleaning_key or None) == cleaning['key']),
                 'boundaries': [str(value) for value in (*self.timeline.grid_timestamps_ns, bounds.end_ns)],
                 'spec': self.spec.to_dict(), 'vocabulary': self.vocabulary.to_dict(),
-                'suggestions': self.static_suggestions(),
-                'legacy_available': self.repo.legacy_path.is_file() and self.document is None}
+                'suggestions': self.static_suggestions()}
 
     def static_suggestions(self) -> list[dict]:
         thresholds = self.adjuster.profile.data['cleaning']['auto_static_detection']
@@ -355,19 +350,18 @@ class DatasetWorkbench:
                 for a, b in zip(edges, edges[1:]) if bounds[b] - bounds[a] >= minimum]
 
     def save(self, body: dict, base: int, key: str, *, migrate: bool = False,
-             annotation_only: bool = False, cleaning_key: str | None = None) -> AnnotationDocument:
+             cleaning_key: str | None = None) -> AnnotationDocument:
         with self.adjuster._revision_lock():
             current = self._refresh(self.vocabulary)
             status = current.alignment()
             if key != status['key'] or not status['reviewed']:
                 raise WorkbenchConflict('review the current alignment before saving fragments')
             previous = current.document
-            if annotation_only or current.cleaning_record is not None:
-                cleaning = current.cleaning_status()
-                if not cleaning['ready'] or cleaning['key'] != cleaning_key:
-                    raise WorkbenchConflict('save or reload the current cleaning before annotating')
-                retained = current.with_cleaning(previous).to_dict()
-                body = {**body, **{field: retained.get(field, {}) for field in _CLEANING_FIELDS}}
+            cleaning = current.cleaning_status()
+            if not cleaning['ready'] or cleaning['key'] != cleaning_key:
+                raise WorkbenchConflict('save or reload the current cleaning before annotating')
+            retained = current.with_cleaning(previous).to_dict()
+            body = {**body, **{field: retained.get(field, {}) for field in _CLEANING_FIELDS}}
             if previous and previous.vocabulary_lock and previous.vocabulary_lock != self.vocabulary.lock():
                 if not migrate:
                     raise WorkbenchConflict('vocabulary changed; explicit migration is required')
@@ -420,8 +414,11 @@ class DatasetWorkbench:
     def source(self) -> dict:
         # Include all referenced image identities, even if the current trim excludes them.
         files = {}
+        session_root = self.session.resolve()
         for stream in self.cameras:
-            root = (self.session / stream.path).resolve()
+            root = (session_root / stream.path).resolve()
+            if not root.is_relative_to(session_root):
+                raise ValueError(f'{stream.id}: frame root escapes the session')
             column = f'{camera_key(stream.id)}.filename'
             for name in {row.get(column) for row in self.rows} - {None, ''}:
                 path = (root / name).resolve()
@@ -658,6 +655,8 @@ class DatasetWorkbench:
 
     def decide(self, episode_id: str, key: str, decision: str,
                reviewer: str, reason: str, stage: str, acknowledge: bool) -> dict:
+        if decision not in ('passed', 'rework', 'excluded', 'unreviewed'):
+            raise ValueError(f'invalid quality decision: {decision!r}')
         if not reviewer:
             raise ValueError('reviewer is required')
         with self.adjuster._revision_lock(), self.files.lock(self.repo.path), self.files.lock(self.reports_path):

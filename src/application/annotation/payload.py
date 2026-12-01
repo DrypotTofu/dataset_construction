@@ -1,4 +1,6 @@
 """Serialize annotation documents for clients with limited integer precision."""
+from copy import deepcopy
+
 from domain.annotations import AnnotationDocument
 
 
@@ -12,4 +14,12 @@ def document_payload(doc: AnnotationDocument, precision_strings: bool) -> dict:
                 interval[key] = str(interval[key])
         for event in data.get('events', ()):
             event['timestamp_ns'] = str(event['timestamp_ns'])
+        if data.get('migrated_from'):
+            migration = deepcopy(data['migrated_from'])
+            trim = migration.get('trim')
+            if isinstance(trim, dict):
+                for key in ('start_ns', 'end_ns'):
+                    if key in trim and trim[key] is not None:
+                        trim[key] = str(trim[key])
+            data['migrated_from'] = migration
     return data

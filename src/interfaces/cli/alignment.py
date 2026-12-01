@@ -5,7 +5,7 @@ import argparse
 import json
 from application.alignment.adjuster import AlignmentAdjuster
 from infrastructure.persistence.alignment_revisions import RevisionConflict
-from domain.timeline import NS_PER_MS
+from domain.timeline import NS_PER_MS, ms_to_ns
 from application.jobs.execution import publish_job_output
 from interfaces.cli.session import _add_profile, _adjuster
 
@@ -14,10 +14,10 @@ def _target_ns(args) -> int:
     if args.target_ns is not None:
         return int(args.target_ns)
     if args.target_ms is not None:
-        return int(round(float(args.target_ms) * NS_PER_MS))
+        return ms_to_ns(args.target_ms)
     auto = args.auto_timestamp_ns
     if auto is not None and args.delta_ms is not None:
-        return int(auto) + int(round(float(args.delta_ms) * NS_PER_MS))
+        return int(auto) + ms_to_ns(args.delta_ms)
     raise SystemExit('provide --target-ns, --target-ms, or '
                      '--auto-timestamp-ns with --delta-ms')
 
@@ -81,8 +81,13 @@ def cmd_adjust(args) -> int:
     if args.action == 'preview':
         targets = []
         for item in args.anchor_target or ():
-            sample, _, target = item.partition('=')
-            targets.append((sample, int(target)))
+            sample, sep, target = item.partition('=')
+            if not sep or not sample.strip() or not target.strip():
+                raise ValueError(f'invalid --anchor-target {item!r}; expected SAMPLE=TIMESTAMP_NS')
+            try:
+                targets.append((sample.strip(), int(target)))
+            except ValueError as exc:
+                raise ValueError(f'invalid --anchor-target timestamp in {item!r}') from exc
         preview = adjuster.preview(adjustment, window_ns=args.window_ms * NS_PER_MS,
                                    anchor_targets=targets or None)
         print(json.dumps(preview.to_dict(), ensure_ascii=False, indent=2))
@@ -112,12 +117,12 @@ def _add_adjust_args(parser: argparse.ArgumentParser) -> None:
                         help='group id for stereo_group/source_group scope')
     parser.add_argument('--sample', required=True, help='anchor sample id')
     parser.add_argument('--target-ns', type=int, default=None)
-    parser.add_argument('--target-ms', type=float, default=None,
+    parser.add_argument('--target-ms', default=None,
                         help='same as target-ns, in ms (absolute reference time)')
     parser.add_argument('--auto-timestamp-ns', type=int, default=None,
                         help='with --delta-ms: compute target = auto + delta')
-    parser.add_argument('--delta-ms', type=float, default=None)
+    parser.add_argument('--delta-ms', default=None)
     parser.add_argument('--base-revision', type=int, default=None)
-    parser.add_argument('--allow-individual-stereo', action='store_true')
+    parser.add_argument('--allow-individual-stereo', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--reason', default='manual visual synchronization')
     parser.add_argument('--operator', default='')

@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Iterable
+from numbers import Integral
 
 
 @dataclass(frozen=True)
@@ -18,8 +19,8 @@ class LinearClockFit:
 
     slope: float
     intercept: float
-    x_origin: float
-    y_origin: float
+    x_origin: int | float
+    y_origin: int | float
     relative_intercept: float
     residuals: tuple[float, ...]
 
@@ -42,7 +43,13 @@ class LinearClockFit:
 
     def predict(self, x: float) -> float:
         """Predict y with origin-relative arithmetic to reduce cancellation."""
-        return self.y_origin + self.relative_intercept + self.slope * (float(x) - self.x_origin)
+        delta = int(x) - self.x_origin if isinstance(x, Integral) else float(x) - self.x_origin
+        return self.y_origin + (self.relative_intercept + self.slope * delta)
+
+    def predict_ns(self, x: int) -> int:
+        return int(self.y_origin) + round(
+            (self.y_origin - int(self.y_origin)) + self.relative_intercept
+            + self.slope * (int(x) - self.x_origin))
 
 
 def fit_linear_timestamps(
@@ -50,34 +57,31 @@ def fit_linear_timestamps(
     y_values: Iterable[float],
 ) -> LinearClockFit:
     """Fit ``y = slope*x + intercept`` without NumPy linear algebra."""
-    xs = [float(v) for v in x_values]
-    ys = [float(v) for v in y_values]
+    xs = [int(v) if isinstance(v, Integral) else float(v) for v in x_values]
+    ys = [int(v) if isinstance(v, Integral) else float(v) for v in y_values]
     if len(xs) != len(ys):
         raise ValueError(f'x/y length mismatch: {len(xs)} != {len(ys)}')
     if len(xs) < 2:
         raise ValueError(f'Need at least 2 samples for linear fit, got {len(xs)}')
 
-    x0 = xs[0]
-    y0 = ys[0]
-    dxs = [x - x0 for x in xs]
-    dys = [y - y0 for y in ys]
+    if not all(math.isfinite(v) for values in (xs, ys) for v in values):
+        raise ValueError('Cannot fit clock drift: timestamps must be finite')
+    x0, y0 = xs[0], ys[0]
+    dxs = [float(x - x0) for x in xs]
+    dys = [float(y - y0) for y in ys]
     n = len(xs)
-
-    sx = math.fsum(dxs)
-    sy = math.fsum(dys)
-    sxx = math.fsum(x * x for x in dxs)
-    sxy = math.fsum(x * y for x, y in zip(dxs, dys))
-    denominator = n * sxx - sx * sx
-    if abs(denominator) < 1e-12:
-        raise ValueError('Cannot fit clock drift: x values are effectively constant')
-
-    slope = (n * sxy - sx * sy) / denominator
-    relative_intercept = (sy - slope * sx) / n
+    scale = max(abs(x) for x in dxs)
+    if not scale:
+        raise ValueError('Cannot fit clock drift: x values are constant')
+    scaled = [x / scale for x in dxs]
+    mean_x = math.fsum(scaled) / n
+    mean_y = math.fsum(dys) / n
+    denominator = math.fsum((x - mean_x) ** 2 for x in scaled)
+    slope = (math.fsum((x - mean_x) * (y - mean_y) for x, y in zip(scaled, dys))
+             / denominator / scale)
+    relative_intercept = mean_y - slope * (mean_x * scale)
     intercept = y0 + relative_intercept - slope * x0
-    residuals = tuple(
-        y - (y0 + relative_intercept + slope * dx)
-        for y, dx in zip(ys, dxs)
-    )
+    residuals = tuple(y - (relative_intercept + slope * x) for x, y in zip(dxs, dys))
 
     return LinearClockFit(
         slope=slope,

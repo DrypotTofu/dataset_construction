@@ -1,4 +1,4 @@
-"""FastAPI application for the datacollection Web platform (T15 v0 skeleton).
+"""FastAPI application for the datacollection Web platform.
 
 Endpoints
 ---------
@@ -6,10 +6,7 @@ GET  /api/sessions                        list sessions
 GET  /api/sessions/{name}                 session info (rows, cameras, annotations)
 GET  /api/sessions/{name}/alignment       motion-curve data (?stride=)
 GET  /api/sessions/{name}/frames/{cam}/{row}?max_width=   JPEG preview frame
-POST /api/sessions/{name}/frames/batch    base64 JPEG map for prefetch windows
-GET  /api/sessions/{name}/annotations     read annotations.json
-PUT  /api/sessions/{name}/annotations     validate + save annotations.json
-GET  /api/task-hierarchy                  T15 controlled vocabulary
+POST /api/sessions/{name}/frames/batch-bin    binary JPEGs for prefetch windows
 GET  /                                    static frontend (index.html)
 
 Run:  python -m interfaces.web.app [--port 8765] [--host 127.0.0.1]
@@ -24,20 +21,19 @@ from typing import Literal
 import yaml
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from domain.task_hierarchy import TaskHierarchy
-from infrastructure.config.task_hierarchy import load_task_hierarchy
 from infrastructure.acquisition.camera_sdk import scan_cameras
 from infrastructure.config.acquisition import (
     CAMERA_SOURCE_TYPES, iter_camera_sources, load_config, read_base_dir, set_base_dir,
 )
 from infrastructure.acquisition.live_preview import latest_preview_path
-from infrastructure.persistence.atomic_io import atomic_write_json, sha256_json
+from domain.fingerprints import sha256_json
+from infrastructure.persistence.atomic_io import atomic_write_json
 from infrastructure.runtime_paths import config_path, data_dir, log_dir, repository_root, workspace_root
-from application.review.session_metadata import DEFAULT_TEMPLATE, TASK_TYPES
+from application.review.session_metadata import metadata_problems, new_session_metadata
 from infrastructure.persistence import fs_browse
 from application.acquisition.control import AcquisitionNotReady
 from infrastructure.process.acquisition import _acquisition
@@ -55,9 +51,9 @@ from infrastructure.video.frames import (
     scan_cache,
 )
 from infrastructure.persistence.jobs import read_log_tail
+from application.jobs.execution import CLEANING_REL
 from infrastructure.process.pipeline import _pipeline
 from infrastructure.persistence.session_index import (
-    SessionDataError,
     NoAlignment,
     SessionIndex,
     SessionNotFound,
@@ -122,18 +118,6 @@ def _acquisition_config_paths() -> list[Path]:
 _PRELOAD_REGISTRY = PreloadRegistry()
 
 VALID_STATUS = {'pending', 'approved', 'rejected'}
-
-
-class AnnotationsIn(BaseModel):
-    version: int = 1
-    reviewed_by: str = ''
-    reviewed_at: str = ''
-    status: str = 'pending'
-    reject_reason: str = ''
-    trim: dict | None = None
-    segments: list[dict] = []
-    flags: list = []
-    notes: str = ''
 
 
 class BatchIn(BaseModel):
@@ -212,12 +196,6 @@ def create_app(index: SessionIndex | None = None,
         DEFAULT_ROOT.mkdir(parents=True, exist_ok=True)
         index.set_root(DEFAULT_ROOT)
     frames = FrameService(index)
-    hier: TaskHierarchy | None = None
-    try:
-        hier = load_task_hierarchy()
-    except Exception:
-        hier = None
-
     app = FastAPI(title='datacollection Web Platform', version='0.1.0')
     # Same-origin app (page + API both served from 127.0.0.1:<port>) — CORS is
     # not needed for the app itself; restrict to local origins instead of '*'.
@@ -494,31 +472,6 @@ def create_app(index: SessionIndex | None = None,
         except (SessionNotFound, NoAlignment) as e:
             raise HTTPException(404, str(e))
 
-    @app.post('/api/sessions/{name}/align')
-    def align_session(name: str):
-        """Start on-demand alignment generation (async; idempotent).
-
-        Preconditions (robot data, anchor metadata) are checked synchronously
-        so the frontend gets an immediate 422; the heavy computation runs in
-        a background thread and progress is polled via
-        ``GET /api/sessions/{name}/align/status``.
-        """
-        from infrastructure.process.auto_alignment import start_alignment
-        try:
-            return start_alignment(index, name)
-        except SessionNotFound as e:
-            raise HTTPException(404, str(e))
-        except ValueError as e:
-            raise HTTPException(422, {'error': str(e)})
-
-    @app.get('/api/sessions/{name}/align/status')
-    def align_status(name: str):
-        from infrastructure.process.auto_alignment import alignment_status
-        try:
-            return alignment_status(index.session_dir(name))
-        except SessionNotFound as exc:
-            raise HTTPException(404, str(exc)) from exc
-
     # --------------------------------------------------------- row status
     @app.get('/api/sessions/{name}/row/{row}')
     def row_status(name: str, row: int):
@@ -543,18 +496,6 @@ def create_app(index: SessionIndex | None = None,
             raise HTTPException(404, str(e))
         return Response(content=data, media_type='image/jpeg',
                         headers={'Cache-Control': 'no-cache'})
-
-    @app.post('/api/sessions/{name}/frames/batch')
-    def frames_batch(name: str, body: BatchIn):
-        """base64 JSON batch — kept for compatibility with older tests only;
-        the web player uses /frames/batch-bin (三.7)."""
-        try:
-            if body.cam not in index.camera_columns(name):
-                raise HTTPException(404, f'unknown camera {body.cam!r}')
-            images = frames.batch(name, body.cam, body.rows, body.max_width)
-        except (SessionNotFound, NoAlignment) as e:
-            raise HTTPException(404, str(e))
-        return {'images': images}
 
     @app.post('/api/sessions/{name}/frames/batch-bin')
     def frames_batch_bin(name: str, body: BatchIn):
@@ -639,86 +580,30 @@ def create_app(index: SessionIndex | None = None,
     def preload_status(name: str):
         return _PRELOAD_REGISTRY.status(name)
 
-    # ----------------------------------------------------- pipeline (verify /
-    # build / video — run the CLI tools as background subprocess jobs)
-    @app.post('/api/sessions/{name}/pipeline/{kind}')
-    def pipeline_start(name: str, kind: str,
-                       confirm: bool = False, force: bool = False):
-        try:
-            session_dir = index.session_dir(name)
-        except SessionNotFound as e:
-            raise HTTPException(404, str(e))
-        if _acquisition.running() and not force:
-            # verify/build/video compete for disk and CPU with the recording
-            st = _acquisition.status()
-            raise HTTPException(409, {
-                'warning': True,
-                'message': f'数据采集正在进行（{st.get("session")}）：'
-                           f'同时跑流水线会抢占磁盘和 CPU，可能影响录制帧率。'
-                           f'确认继续？'})
-        acq_note = ' [录制中]' if _acquisition.running() else ''
-        if kind == 'verify':
-            if index.session_info(name)['sdk_capture']:
-                from infrastructure.persistence.alignment_workspace import create_alignment_adjuster
+    @app.post('/api/sessions/{name}/pipeline/video')
+    def export_preview_video(name: str, confirm: bool = False, force: bool = False):
+        from infrastructure.persistence.workbench import create_dataset_workbench
 
-                path = index.alignment_path(name).parent / 'quality.json'
-                if not path.is_file():
-                    path = create_alignment_adjuster(session_dir).materialize_auto() / 'quality.json'
-                return {'status': 'done', 'quality': json.loads(path.read_text(encoding='utf-8'))}
-            return _pipeline.start('verify', '验证对齐' + acq_note,
-                                   ['interfaces.cli.verify_alignment', '--session', str(session_dir)],
-                                   data_root=index.root, session=session_dir)
-        if kind in ('build', 'video'):
-            from infrastructure.persistence.annotations import AnnotationRepository
-
-            try:
-                document, _ = AnnotationRepository(session_dir).read_or_migrate(write=False)
-            except (OSError, ValueError) as exc:
-                raise HTTPException(422, str(exc)) from exc
-            if kind == 'build':
-                if document is None or document.status != 'approved':
-                    raise HTTPException(422, '正式构建需要审核通过的会话')
-                return start_versioned_pipeline(name, 'episodes')
-            if not confirm and not (document and (document.trim or document.kept_ranges
-                                                   or document.excluded_ranges)):
-                raise HTTPException(409, {'warning': True,
-                                          'message': '当前会话未设置裁剪范围，确认导出整段预览？'})
-            return _pipeline.start('video', '导出对齐预览' + acq_note,
-                                   ['infrastructure.video.images_to_video', '--session',
-                                    str(session_dir), '--timestamp-overlay'],
-                                   data_root=index.root, session=session_dir)
-        raise HTTPException(404, f'unknown pipeline kind {kind!r}')
-
-    @app.post('/api/v1/sessions/{name}/pipeline/{kind}', status_code=202)
-    def start_versioned_pipeline(name: str, kind: str, fps: int | None = None,
-                                 chunk_steps: int | None = None):
-        from infrastructure.config.profiles import build_effective_profile
-        from infrastructure.version import detect_code_version
-        from infrastructure.persistence.input_snapshot import operation_key
-
-        if kind not in ('episodes', 'export'):
-            raise HTTPException(404, 'unknown pipeline kind')
-        if fps is not None and not 1 <= fps <= 240:
-            raise HTTPException(422, 'invalid fps')
-        if chunk_steps is not None and not 1 <= chunk_steps <= 600:
-            raise HTTPException(422, 'invalid chunk_steps')
         try:
             session = index.session_dir(name)
-        except (FileNotFoundError, ValueError) as exc:
+        except SessionNotFound as exc:
             raise HTTPException(404, str(exc)) from exc
-        if _acquisition.running():
-            raise HTTPException(409, '录制中无法启动版本化流水线')
-        command = ['episode', 'build'] if kind == 'episodes' else ['export', 'run']
-        argv = ['interfaces.cli', *command, '--session', str(session)]
-        if fps is not None:
-            argv += ['--fps', str(fps)]
-        if chunk_steps is not None:
-            argv += ['--chunk-steps', str(chunk_steps)]
-        profile = build_effective_profile()
-        key = operation_key(session, kind, {'fps': fps, 'chunk_steps': chunk_steps},
-                            config_hash=profile.hash, code_version=detect_code_version())
-        return _pipeline.start(kind, kind, argv, data_root=index.root, session=session,
-                               idempotency_key=key, config_hash=profile.hash)
+        recording = _acquisition.running()
+        if recording and not force:
+            raise HTTPException(409, {'warning': True, 'message': '采集期间导出会占用磁盘和 CPU，确认继续？'})
+        if not confirm:
+            cleaned = False
+            try:
+                if (session / CLEANING_REL).is_file():
+                    workbench = create_dataset_workbench(session)
+                    cleaned = workbench.cleaning_status()['ready']
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                raise HTTPException(422, str(exc)) from exc
+            if not cleaned:
+                raise HTTPException(409, {'warning': True, 'message': '当前会话未设置裁剪范围，确认导出整段预览？'})
+        return _pipeline.start(
+            'video', '导出对齐预览', ['infrastructure.video.images_to_video', '--session',
+                str(session), '--timestamp-overlay'], data_root=index.root, session=session)
 
     @app.get('/api/pipeline/{job_id}/status')
     def pipeline_status(job_id: str):
@@ -748,10 +633,16 @@ def create_app(index: SessionIndex | None = None,
         except SessionNotFound as e:
             raise HTTPException(404, str(e))
         p = session_dir / 'session_meta.json'
-        if p.exists():
+        defaults = new_session_metadata()
+        try:
             meta = json.loads(p.read_text(encoding='utf-8'))
-            return {k: meta.get(k, v) for k, v in DEFAULT_TEMPLATE.items()}
-        return dict(DEFAULT_TEMPLATE)
+        except FileNotFoundError:
+            return defaults
+        except (OSError, ValueError) as exc:
+            raise HTTPException(422, f'无法读取会话元数据: {exc}') from exc
+        if not isinstance(meta, dict):
+            raise HTTPException(422, '会话元数据必须是对象')
+        return {k: meta.get(k, v) for k, v in defaults.items()}
 
     @app.put('/api/sessions/{name}/meta')
     def session_meta_put(name: str, body: dict):
@@ -759,107 +650,21 @@ def create_app(index: SessionIndex | None = None,
             session_dir = index.session_dir(name)
         except SessionNotFound as e:
             raise HTTPException(404, str(e))
-        problems = []
-        meta = dict(DEFAULT_TEMPLATE)
-        for k in DEFAULT_TEMPLATE:
-            if k in body:
-                meta[k] = body[k]
-        if not isinstance(meta['task_type'], str) or meta['task_type'] not in TASK_TYPES:
-            problems.append(f"task_type must be one of {TASK_TYPES}")
-        for k in ('session_name', 'task_instruction', 'operator', 'organ_model',
-                  'camera_calibration', 'notes'):
-            if not isinstance(meta[k], str):
-                problems.append(f'{k} must be a string')
-        if not isinstance(meta['subtask_sequence'], list):
-            problems.append('subtask_sequence must be a list')
-        if not isinstance(meta['instruments'], dict):
-            problems.append('instruments must be a dict')
-        if problems:
+        meta = new_session_metadata()
+        unknown = set(body) - meta.keys()
+        if unknown:
+            raise HTTPException(422, {'errors': [f'unknown metadata fields: {sorted(unknown)}']})
+        meta.update(body)
+        if problems := metadata_problems(meta):
             raise HTTPException(422, {'errors': problems})
         out = session_dir / 'session_meta.json'
         with index.mutation_lock:
             atomic_write_json(out, meta)
         return {'ok': True, 'saved': meta}
 
-    # ---------------------------------------------------------- annotations
-    @app.get('/api/sessions/{name}/annotations')
-    def get_annotations(name: str):
-        try:
-            return index.read_annotations(name)
-        except SessionNotFound as e:
-            raise HTTPException(404, str(e))
-        except SessionDataError as e:
-            raise HTTPException(409, str(e))
-
-    @app.put('/api/sessions/{name}/annotations')
-    def put_annotations(name: str, body: AnnotationsIn):
-        ann = body.model_dump()
-        # PyQt5 parity: reviewed_by / reviewed_at generated at save time with
-        # identical formatting (os username, local-time ISO seconds).
-        if not ann.get('reviewed_by'):
-            ann['reviewed_by'] = _os_user()
-        if not ann.get('reviewed_at'):
-            ann['reviewed_at'] = _local_iso_seconds()
-        if ann['status'] == 'rejected' and not ann.get('reject_reason'):
-            ann['reject_reason'] = 'rejected in review'
-        with index.mutation_lock:
-            try:
-                session_dir = index.session_dir(name)
-            except SessionNotFound as e:
-                raise HTTPException(404, str(e))
-            if (index.session_info(name)['sdk_capture']
-                    or (session_dir / 'annotations' / 'annotations.json').is_file()):
-                raise HTTPException(409, '此会话已使用纳秒标注，请在“校正与标注”中保存')
-            problems = _validate_annotations(body, index, hier, name)
-            if problems:
-                raise HTTPException(422, {'errors': problems})
-            try:
-                index.read_manifest()
-                index.write_annotations(name, ann)
-                index.update_manifest(name, ann['status'], ann['reviewed_at'])
-            except SessionDataError as e:
-                raise HTTPException(409, str(e))
-            except OSError as e:
-                raise HTTPException(500, f'write failed: {e}')
-        return {'ok': True, 'saved': ann}
-
-    @app.get('/api/review/queue')
-    def review_queue():
-        try:
-            return index.review_queue()
-        except SessionDataError as e:
-            raise HTTPException(409, str(e))
-
-    @app.get('/api/review/manifest')
-    def review_manifest():
-        try:
-            return index.read_manifest()
-        except SessionDataError as e:
-            raise HTTPException(409, str(e))
-
     # ------------------------------------------------------- task hierarchy
-    @app.get('/api/task-hierarchy')
-    def task_hierarchy():
-        if hier is None:
-            raise HTTPException(503, 'task_hierarchy.yaml missing/unreadable')
-        return {
-            'version': hier.version,
-            'status': hier.status,
-            'placeholder': hier.is_placeholder(),
-            'levels': hier.levels,
-            'all_paths': hier.all_paths(),
-            'labels': {'/'.join(p): hier.label_for_path(p) for p in hier.all_paths()},
-        }
-
-    # ---------------------------------------------------------------- v1 API
-    # Plan P2-01/P3-09: new routers are mounted side-by-side with the legacy
-    # /api routes (adapters), never replacing them in the same step.
-    try:
-        from interfaces.web.routers import register_v1_routers
-        register_v1_routers(app, index)
-    except Exception as exc:  # noqa: BLE001 - legacy platform must still boot
-        import logging
-        logging.getLogger(__name__).warning('v1 routers not mounted: %s', exc)
+    from interfaces.web.routers import register_v1_routers
+    register_v1_routers(app, index)
 
     # ---------------------------------------------------------------- static
     if STATIC_DIR.is_dir():
@@ -872,23 +677,14 @@ def create_app(index: SessionIndex | None = None,
 def _busy_reason(data_root: Path | None = None, *, include_preload: bool = True,
                  preload_session: str | None = None) -> list[str]:
     """Background work that must not see its inputs move or disappear."""
-    from infrastructure.process.auto_alignment import running_alignments
 
     busy = ([f'预加载: {s}' for s in _PRELOAD_REGISTRY.running()
              if preload_session is None or s == preload_session] if include_preload else [])
-    busy.extend(f'自动对齐: {session.name}' for session in
-                running_alignments(data_root))
     busy += [f'{j["label"]} ({j["id"]})' for j in _pipeline.running_jobs(data_root=data_root)]
     if _acquisition.running():
         st = _acquisition.status()
         busy.append(f'数据采集: {st.get("session")} ({st.get("id")})')
     return busy
-
-
-def _os_user() -> str:
-    """Same as review.review_session.os_user (USERNAME/USER env)."""
-    import os
-    return os.environ.get('USERNAME') or os.environ.get('USER') or ''
 
 
 def _root_info(index: SessionIndex, settings: WebSettings) -> dict:
@@ -979,49 +775,6 @@ def _client_is_local(request: Request) -> bool:
     except ValueError:
         return False
     return ip.is_loopback or ip.is_private
-
-
-def _local_iso_seconds() -> str:
-    """PyQt5 parity: local time, UTC offset, seconds precision."""
-    from datetime import datetime, timezone
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds')
-
-
-def _validate_annotations(body: AnnotationsIn, index: SessionIndex,
-                          hier: TaskHierarchy | None, name: str) -> list[str]:
-    """Replicate the PyQt5 review tool's invariants + T15 segment checks."""
-    problems: list[str] = []
-    if body.status not in VALID_STATUS:
-        problems.append(f'status must be one of {sorted(VALID_STATUS)}')
-    if body.status == 'rejected' and not body.reject_reason:
-        problems.append('reject_reason required when status=rejected')
-    try:
-        n = len(index.alignment(name))
-    except NoAlignment:
-        return problems + ['no alignment table for this session']
-    if body.trim is not None:
-        tr = body.trim
-        if not isinstance(tr, dict) or not all(k in tr for k in ('start_row', 'end_row')):
-            problems.append('trim must have start_row and end_row')
-        else:
-            s0, s1 = tr.get('start_row'), tr.get('end_row')
-            if not (isinstance(s0, int) and isinstance(s1, int)):
-                problems.append('trim rows must be ints')
-            elif not (0 <= s0 <= s1 < n):
-                problems.append(f'trim [{s0}, {s1}] out of range [0, {n})')
-    if body.segments:
-        if hier is None:
-            # vocab missing/corrupt: never silently accept unvalidated segments
-            raise HTTPException(
-                503, 'task_hierarchy.yaml unavailable — segment validation '
-                     'cannot run; fix or restore the vocabulary file')
-        problems.extend(f'segments: {p}' for p in hier.validate_segments(body.segments))
-        for i, seg in enumerate(body.segments):
-            for key in ('start_row', 'end_row'):
-                v = seg.get(key)
-                if isinstance(v, int) and not (0 <= v < n):
-                    problems.append(f'segments[{i}].{key} {v} out of range [0, {n})')
-    return problems
 
 
 def main() -> None:

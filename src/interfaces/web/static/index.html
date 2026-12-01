@@ -27,8 +27,6 @@
         <span id="session-health" class="session-health" hidden></span>
         <span id="global-job" class="pipe-badge global-job" hidden></span>
       </header>
-      <div id="align-status"></div>
-      <div id="align-progress" hidden><div id="align-progress-fill"></div></div>
       <div id="camera-selector" aria-label="主视频画面选择">
         <span class="camera-selector-title">显示画面</span>
         <div id="camera-options"></div>
@@ -83,8 +81,6 @@
             <div id="track-label">视频<small>30 Hz</small></div>
             <div id="track-content">
               <div id="track-clip"><span id="clip-title">未选择会话</span></div>
-              <div id="track-segments"></div>
-              <div id="trim-region"></div>
               <div id="playhead"></div>
             </div>
           </div>
@@ -93,8 +89,6 @@
                  aria-label="视频时间轴，点击或拖动定位">
         </div>
         <div class="buttons">
-          <button id="btn-in" hidden disabled>IN</button>
-          <button id="btn-out" hidden disabled>OUT</button>
           <button id="btn-prev" class="tbtn" aria-label="上一帧" title="上一帧 ( ← )"></button>
           <button id="btn-play" class="tbtn play" aria-label="播放" title="播放 / 暂停 ( 空格 )"></button>
           <button id="btn-next" class="tbtn" aria-label="下一帧" title="下一帧 ( → )"></button>
@@ -105,16 +99,8 @@
             <option value="4">4x</option>
           </select>
           <span id="time-info"></span>
-          <span id="trim-info" hidden></span>
-          <select id="status" hidden disabled>
-            <option value="pending">pending</option>
-            <option value="approved">approved</option>
-            <option value="rejected">rejected</option>
-          </select>
-          <button id="btn-save" hidden disabled>保存</button>
           <button id="btn-pipe" hidden disabled></button>
           <span id="pipe-badge" class="pipe-badge" hidden></span>
-          <button id="btn-next-session" hidden disabled></button>
         </div>
       </section>
     </main>
@@ -134,14 +120,11 @@
             <button id="btn-pipe-log" class="mini" title="查看运行日志">日志</button>
           </div>
           <div class="pipe-buttons">
-            <button id="btn-verify" disabled>验证对齐</button>
-            <button id="btn-build" disabled>构建数据集</button>
             <button id="btn-video" disabled>导出视频</button>
             <button id="btn-meta" disabled>写入元数据</button>
           </div>
           <div class="sub dialog-note">
-            顺序一般为：保存评审（IN/OUT + 状态）→ 验证对齐 → 构建数据集 → 导出视频；
-            写入元数据可在保存后随时做。运行日志在任务结束时自动展开。
+            视频按当前对齐版本和清洗范围导出。
           </div>
         </div>
         <pre id="pipe-log" hidden></pre>
@@ -313,10 +296,18 @@
       </div>
     </div>
   </div>
-  <div id="toast" hidden></div>
+  <dialog id="session-delete-dialog" aria-labelledby="session-delete-title">
+    <h2 id="session-delete-title">删除会话</h2>
+    <p id="session-delete-summary"></p>
+    <form method="dialog">
+      <button value="cancel" autofocus>取消</button>
+      <button value="trash">移入回收站</button>
+      <button value="permanent">永久删除…</button>
+    </form>
+  </dialog>
+  <div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="core/events.js"></script>
   <script src="core/request-gate.js"></script>
-  <script src="core/draft-guard.js"></script>
   <script src="core/session-store.js"></script>
   <script src="core/job-store.js"></script>
   <script src="app.js"></script>

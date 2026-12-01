@@ -11,13 +11,16 @@ import errno
 import hashlib
 import io
 import json
+import logging
 import os
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, TextIO
+from uuid import uuid4
 
-from domain.fingerprints import sha256_json
+
+logger = logging.getLogger(__name__)
 
 if os.name == 'nt':
     import msvcrt
@@ -101,7 +104,8 @@ def _replace_with_retry(src: Path, dst: Path, *,
             return
         except PermissionError as exc:
             last = exc
-            time.sleep(delay_s * (attempt + 1))
+            if attempt + 1 < attempts:
+                time.sleep(delay_s * (attempt + 1))
     assert last is not None
     raise last
 
@@ -130,15 +134,57 @@ def read_json(path: str | Path, default: Any = None) -> Any:
         raise
 
 
+def _jsonl_object(raw: bytes) -> dict[str, Any]:
+    record = json.loads(raw)
+    if not isinstance(record, dict):
+        raise ValueError('expected a JSON object')
+    return record
+
+
+def _jsonl_tail(handle: BinaryIO) -> tuple[int, bytes]:
+    end = handle.seek(0, os.SEEK_END)
+    if end == 0:
+        return end, b''
+    handle.seek(end - 1)
+    if handle.read(1) == b'\n':
+        return end, b''
+    cursor = end
+    while cursor > 0:
+        start = max(0, cursor - 8192)
+        handle.seek(start)
+        index = handle.read(cursor - start).rfind(b'\n')
+        if index >= 0:
+            cursor = start + index + 1
+            break
+        cursor = start
+    handle.seek(cursor)
+    return cursor, handle.read()
+
+
 def append_jsonl(path: str | Path, obj: Any) -> Path:
-    """Append one JSON object as a line (durable append-only log)."""
+    """Append one JSON object, preserving evidence of an interrupted tail."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(obj, ensure_ascii=False, allow_nan=False) + '\n'
-    with file_lock(p), open(p, 'a', encoding='utf-8', newline='\n') as fh:
-        fh.write(line)
-        fh.flush()
-        os.fsync(fh.fileno())
+    line = (json.dumps(obj, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
+    with file_lock(p), p.open('a+b') as handle:
+        offset, tail = _jsonl_tail(handle)
+        if tail:
+            if tail.strip():
+                try:
+                    _jsonl_object(tail)
+                except ValueError:
+                    evidence = p.with_name(f'{p.name}.truncated-{uuid4().hex}')
+                    atomic_write_bytes(evidence, tail)
+                    handle.truncate(offset)
+                    logger.warning('Recovered interrupted JSONL append in %s; preserved bytes in %s',
+                                   p, evidence)
+                else:
+                    handle.write(b'\n')
+            else:
+                handle.write(b'\n')
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
     return p
 
 
@@ -147,11 +193,16 @@ def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
     if not p.is_file():
         return []
     out: list[dict[str, Any]] = []
-    for line in p.read_text(encoding='utf-8').splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        out.append(json.loads(line))
+    with p.open('rb') as handle:
+        for number, raw in enumerate(handle, 1):
+            if not raw.strip():
+                continue
+            try:
+                out.append(_jsonl_object(raw))
+            except ValueError as exc:
+                if raw.endswith(b'\n'):
+                    raise ValueError(f'{p}:{number}: invalid JSONL record: {exc}') from exc
+                logger.warning('%s:%d: interrupted JSONL record at the end of the file', p, number)
     return out
 
 
@@ -236,17 +287,11 @@ def verify_hash_manifest(root: str | Path, manifest: dict[str, Any],
     base = Path(root)
     recorded: dict[str, dict[str, Any]] = manifest.get('files', {})
     scan = manifest.get('scan')
-    if scan is None:
-        # Old manifests lack the scanner settings. Preserve the historical
-        # added-file exclusions unless the baseline itself recorded such paths.
-        recorded_parts = {part for rel in recorded for part in Path(rel).parts}
-        legacy_exclusions = ('.git', '_web_preview', '_web_logs', '__pycache__')
-        excluded = tuple(name for name in legacy_exclusions if name not in recorded_parts)
-        current = hash_manifest(base, exclude_dirs=excluded)
-    else:
-        current = hash_manifest(base, patterns=tuple(scan['patterns']),
-                                exclude_dirs=tuple(scan['exclude_dirs']),
-                                follow_symlinks=scan['follow_symlinks'])
+    if not isinstance(scan, dict):
+        raise ValueError('hash manifest is missing scan settings')
+    current = hash_manifest(base, patterns=tuple(scan['patterns']),
+                            exclude_dirs=tuple(scan['exclude_dirs']),
+                            follow_symlinks=scan['follow_symlinks'])
     now = current['files']
     missing = sorted(set(recorded) - set(now))
     added = sorted(set(now) - set(recorded))

@@ -71,13 +71,6 @@ def relative_rot_6d(q0_wxyz: Iterable[float],
     return np.concatenate([rel[:, 0], rel[:, 1]])
 
 
-def rotation_angle_deg(q0_wxyz: Iterable[float],
-                       q1_wxyz: Iterable[float]) -> float:
-    rel = quat_wxyz_to_matrix(q0_wxyz).T @ quat_wxyz_to_matrix(q1_wxyz)
-    cos_theta = float(np.clip((np.trace(rel) - 1.0) / 2.0, -1.0, 1.0))
-    return float(np.degrees(np.arccos(cos_theta)))
-
-
 def jaw_normalised(angle: float) -> float:
     value = (float(angle) - JAW_LO) / (JAW_HI - JAW_LO)
     return float(np.clip(value, 0.0, 1.0))

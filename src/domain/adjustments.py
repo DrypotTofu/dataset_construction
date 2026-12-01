@@ -191,11 +191,8 @@ class ManualAdjustment:
             raise AdjustmentError(f'unknown scope {self.scope!r}')
         if self.stage not in AlignmentStage.ALL:
             raise AdjustmentError(f'unknown alignment stage {self.stage!r}')
-        if self.stage == AlignmentStage.CAMERA and self.scope not in (
-                AdjustmentScope.STREAM, AdjustmentScope.WRIST_GROUP):
-            raise AdjustmentError(
-                'camera-stage adjustment requires scope=wrist_group '
-                '(scope=stream is accepted only for legacy revisions)')
+        if self.stage == AlignmentStage.CAMERA and self.scope != AdjustmentScope.WRIST_GROUP:
+            raise AdjustmentError('camera-stage adjustment requires scope=wrist_group')
         if self.scope == AdjustmentScope.WRIST_GROUP \
                 and self.stage != AlignmentStage.CAMERA:
             raise AdjustmentError('scope=wrist_group requires stage=camera')
@@ -308,19 +305,14 @@ class ManualAdjustment:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> 'ManualAdjustment':
-        anchor = data.get('anchor') or {}
+        anchor = data['anchor']
         return cls(
             scope=str(data['scope']),
             stream_ids=tuple(data['stream_ids']),
-            anchor_stream_id=str(anchor.get('stream_id',
-                                            data.get('anchor_stream_id', ''))),
-            anchor_sample_id=str(anchor.get('sample_id',
-                                            data.get('anchor_sample_id', ''))),
-            auto_timestamp_ns=int(anchor.get('auto_timestamp_ns',
-                                             data.get('auto_timestamp_ns'))),
-            target_robot_timestamp_ns=int(
-                anchor.get('target_robot_timestamp_ns',
-                           data.get('target_robot_timestamp_ns'))),
+            anchor_stream_id=str(anchor['stream_id']),
+            anchor_sample_id=str(anchor['sample_id']),
+            auto_timestamp_ns=int(anchor['auto_timestamp_ns']),
+            target_robot_timestamp_ns=int(anchor['target_robot_timestamp_ns']),
             delta_ns=int(data['delta_ns']),
             base_revision=int(data.get('base_revision', 0)),
             revision=int(data.get('revision', 0)),
@@ -330,7 +322,7 @@ class ManualAdjustment:
             created_at=str(data.get('created_at', '')),
             schema_version=int(data.get('schema_version', 1)),
             stereo_sync_broken=bool(data.get('stereo_sync_broken', False)),
-            stage=str(data.get('stage', AlignmentStage.ROBOT)),
+            stage=str(data['stage']),
         )
 
 

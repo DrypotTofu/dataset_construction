@@ -35,26 +35,6 @@
     generations.set(scope, current(scope) + 1);
   }
 
-  class StaleResponse extends Error {
-    constructor(scope) {
-      super('stale response for ' + (scope || 'global'));
-      this.name = 'StaleResponse';
-      this.stale = true;
-    }
-  }
-
-  async function json(url, token, options) {
-    const response = await fetch(url, options);
-    if (!isCurrent(token)) throw new StaleResponse(token && token.scope);
-    const data = await response.json();
-    if (!isCurrent(token)) throw new StaleResponse(token && token.scope);
-    if (!response.ok) {
-      const detail = data && (data.detail || data.error);
-      throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail || data));
-    }
-    return data;
-  }
-
   global.datacollection = global.datacollection || {};
-  global.datacollection.requests = { begin, isCurrent, invalidate, current, json, StaleResponse };
+  global.datacollection.requests = { begin, isCurrent, invalidate };
 })(typeof globalThis !== 'undefined' ? globalThis : window);

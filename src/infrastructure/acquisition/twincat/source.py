@@ -88,10 +88,6 @@ class TwinCATConfig:
     ams_net_id: str = '169.254.226.99.1.1'
     ams_port: int = 851  # TC3 default
     ip_address: str = '192.168.22.22'
-    # NOTE (CODE_REVIEW_20260830 2.1): kept for config compatibility; the
-    # installed pyads version's Connection(ams_net_id, ams_net_port,
-    # ip_address) has no local-AMS parameter to pass it into.
-    local_ams_net_id: str | None = None
     cycle_period_ms: float = 1.0  # 1 kHz default
     symbols: dict[str, str] | None = None
     symbol_shapes: dict[str, tuple[int, ...] | list[int]] | None = None
@@ -187,6 +183,10 @@ class TwinCATSource(DataSource):
         alpha = self.config.twincat_master_sync_alpha
         if type(alpha) not in (int, float) or not 0 <= alpha <= 1:
             raise ValueError('twincat_master_sync_alpha must be in [0, 1]')
+        if type(self.config.selected_arm) is not int or not 1 <= self.config.selected_arm <= 4:
+            raise ValueError('selected_arm must be an integer in 1..4')
+        if type(self.config.num_connections) is not int or self.config.num_connections < 1:
+            raise ValueError('num_connections must be a positive integer')
         self._ads = load_ads()
         self._missed_cycles = 0
         self._consecutive_errors = 0

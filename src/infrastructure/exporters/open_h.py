@@ -14,7 +14,7 @@ from typing import Any
 
 from application.export.base import DatasetExporter, ExportPlan
 from domain.episode_ir import EpisodeIR
-from infrastructure.persistence.atomic_io import atomic_write_text
+from infrastructure.persistence.atomic_io import atomic_text_writer
 
 SCHEMA_VERSION = 0.1
 
@@ -28,12 +28,18 @@ class OpenHExporter(DatasetExporter):
 
     def to_episode(self, episode: EpisodeIR) -> dict[str, Any]:
         observations = []
+        roots = {}
         for sample in episode.samples:
+            images = {}
+            for stream_id in sample.frames:
+                path = self._frame_path(episode, sample, stream_id)
+                root = self.frame_roots[stream_id]
+                roots[stream_id] = str(root)
+                images[stream_id] = path.relative_to(root).as_posix()
             observations.append({
                 'timestamp_ns': sample.timeline_timestamp_ns,
                 'state': _json_values(sample.state),
-                'images': {stream_id: frame.filename
-                           for stream_id, frame in sample.frames.items()},
+                'images': images,
                 'valid': bool(sample.valid),
             })
         actions = [_json_values(sample.action) for sample in episode.samples]
@@ -58,6 +64,7 @@ class OpenHExporter(DatasetExporter):
                 'reference_timeline_id': episode.reference_timeline_id,
                 'config_hash': episode.config_hash,
                 'code_version': episode.code_version,
+                'frame_roots': roots,
             },
             'metadata': episode.metadata,
         }
@@ -77,7 +84,9 @@ class OpenHExporter(DatasetExporter):
             tasks=sorted({ep.instruction for ep in prepared}),
             policy_reports=reports,
             warnings=['Open-H mapping is a documented target sample, not yet '
-                      'validated against an official loader'],
+                      'validated against an official loader'] + (
+                          ['Export unavailable: no episodes passed the data policy']
+                          if not prepared else []),
             profile=self.profile.to_dict(),
         )
 
@@ -88,9 +97,10 @@ class OpenHExporter(DatasetExporter):
         out = Path(out)
         out.mkdir(parents=True, exist_ok=True)
         target = out / 'open_h_episodes.jsonl'
-        atomic_write_text(target, ''.join(
-            json.dumps(self.to_episode(episode), ensure_ascii=False, allow_nan=False) + '\n'
-            for episode in prepared))
+        with atomic_text_writer(target) as handle:
+            for episode in prepared:
+                handle.write(json.dumps(self.to_episode(episode), ensure_ascii=False, allow_nan=False))
+                handle.write('\n')
         return {'out': str(out), 'format': 'open_h',
                 'episodes': len(prepared), 'file': str(target),
                 'policy_reports': reports}

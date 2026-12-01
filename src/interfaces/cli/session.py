@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 from typing import Any
-from infrastructure.persistence.session_reader import build_session_manifest
+from infrastructure.persistence.session_reader import SessionReadError, build_session_manifest
 from application.alignment.adjuster import AlignmentAdjuster
 from infrastructure.persistence.alignment_workspace import create_alignment_adjuster
 from infrastructure.config.profiles import ConfigError, build_effective_profile
@@ -24,16 +24,23 @@ def _session(args) -> Path:
     return session
 
 
+def _manifest(session: Path):
+    try:
+        return build_session_manifest(session)
+    except SessionReadError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
 def _adjuster(args) -> AlignmentAdjuster:
     session = _session(args)
     profile = _profile(args)
-    manifest = build_session_manifest(session)
+    manifest = _manifest(session)
     return create_alignment_adjuster(session, manifest=manifest, profile=profile)
 
 
 def cmd_manifest(args) -> int:
     session = _session(args)
-    manifest = build_session_manifest(session)
+    manifest = _manifest(session)
     text = manifest.to_json()
     if args.out:
         Path(args.out).write_text(text + '\n', encoding='utf-8')

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -68,7 +69,7 @@ class Job:
             'kind': self.kind,
             'status': self.status,
             'session': self.session,
-            'params': self.params,
+            'params': deepcopy(self.params),
             'idempotency_key': self.idempotency_key,
             'config_hash': self.config_hash,
             'code_version': self.code_version,
@@ -78,7 +79,7 @@ class Job:
             'heartbeat_epoch': self.heartbeat_epoch,
             'pid': self.pid,
             'log_path': self.log_path,
-            'result': self.result,
+            'result': deepcopy(self.result),
             'error': self.error,
             'error_code': self.error_code,
             'cancel_requested': self.cancel_requested,

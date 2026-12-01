@@ -1,7 +1,7 @@
 /* Session-scoped state used for cross-workspace consistency.
  *
  * app.js remains the owner of playback/cache internals, but every piece of
- * session metadata that other panels depend on (revision, annotations, trim,
+ * session metadata that other panels depend on (revision, annotations,
  * quality, stale artifacts, active jobs) is mirrored here.  Panels read
  * `snapshot()` and listen to `session.changed` instead of keeping their own
  * copy — closing or switching a dialog therefore cannot leave a stale status
@@ -9,74 +9,56 @@
  */
 (function (global) {
   'use strict';
-  const bus = (global.datacollection && global.datacollection.events) || { emit() {} };
-
-  const state = {
+  const createDefaultState = () => ({
     session: null,
     nRows: 0,
     row: 0,
     fps: 30,
-    gridStepNs: null,
     alignmentRevision: 0,
     annotationRevision: 0,
     annotations: null,
-    trim: null,
     qualityOk: true,
     stale: null,
     dirty: false,
-  };
+  });
+  const state = createDefaultState();
 
   function snapshot() {
-    return {
-      ...state,
-      annotations: state.annotations,
-      trim: state.trim,
-      stale: state.stale,
-    };
+    // The payload objects are read-only views owned by the caller.
+    return { ...state };
   }
 
   function emit(reason) {
-    bus.emit('session.changed', { session: state.session, reason, ...snapshot() });
+    const bus = global.datacollection?.events;
+    if (!bus) throw new Error('session store requires the event bus');
+    bus.emit('session.changed', { reason, ...snapshot() });
   }
 
   function setSession(name, info) {
-    Object.assign(state, {
-      session: name || null,
-      nRows: (info && info.nRows) || 0,
-      row: (info && info.row) || 0,
-      fps: (info && info.fps) || 30,
-      gridStepNs: (info && info.gridStepNs) || null,
-      alignmentRevision: (info && info.alignmentRevision) || 0,
-      annotationRevision: (info && info.annotationRevision) || 0,
-      annotations: (info && info.annotations) || null,
-      trim: (info && info.trim) || null,
-      qualityOk: info && info.qualityOk !== undefined ? !!info.qualityOk : true,
-      stale: (info && info.stale) || null,
-      dirty: false,
-    });
+    Object.assign(state, createDefaultState());
+    state.session = name || null;
+    applyPatch(info);
+    state.dirty = false;
     emit('set');
   }
 
+  function applyPatch(patch) {
+    for (const [key, value] of Object.entries(patch || {})) {
+      if (key === 'session' || !Object.hasOwn(state, key)) continue;
+      if (key === 'fps' && !(Number.isFinite(value) && value > 0)) continue;
+      if (['row', 'nRows', 'alignmentRevision', 'annotationRevision'].includes(key)
+          && !(Number.isInteger(value) && value >= 0)) continue;
+      state[key] = value;
+    }
+  }
+
   function update(patch) {
-    Object.assign(state, patch || {});
+    applyPatch(patch);
     emit('update');
   }
 
   function clear() {
-    Object.assign(state, {
-      session: null,
-      nRows: 0,
-      row: 0,
-      fps: 30,
-      gridStepNs: null,
-      alignmentRevision: 0,
-      annotationRevision: 0,
-      annotations: null,
-      trim: null,
-      qualityOk: true,
-      stale: null,
-      dirty: false,
-    });
+    Object.assign(state, createDefaultState());
     emit('clear');
   }
 

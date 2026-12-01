@@ -79,7 +79,7 @@ def record(args) -> None:
         status = CaptureStatusTracker(out, args.source_name)
         writers = [threading.Thread(
             target=writer_loop, args=(frames, done, out, args.source_name,
-                                      args.image_format, 0, 0, args.png_compression,
+                                      args.image_format, args.png_compression,
                                       meta, lock, committed, failed),
             kwargs={'status': status}, daemon=True)
             for _ in range(max(1, args.writer_threads))]

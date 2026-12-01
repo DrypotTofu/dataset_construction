@@ -1,4 +1,5 @@
 """Infrastructure helpers shared by CLI, web and workers."""
+from domain.fingerprints import sha256_json
 from infrastructure.persistence.atomic_io import (
     AtomicWriteError,
     LockTimeout,
@@ -11,7 +12,6 @@ from infrastructure.persistence.atomic_io import (
     read_json,
     read_jsonl,
     sha256_file,
-    sha256_json,
     verify_hash_manifest,
 )
 

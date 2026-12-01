@@ -33,6 +33,7 @@ import numpy as np
 
 from domain.acquisition_time import ns_to_beijing_iso8601
 from domain.alignment.columns import stream_column_key
+from domain.paths import path_component
 
 logging.basicConfig(
     level=logging.INFO,
@@ -232,13 +233,12 @@ def aligned_session_videos(session: Path, codec: str, timestamp_overlay: bool) -
         raise ValueError('The active alignment has no rows')
     step = _median_step(grid)
     annotations = AnnotationRepository(session)
+    document = None
     if 'cleaning_sha256' in snapshot:
         workbench = create_dataset_workbench(session)
         if not workbench.cleaning_status()['ready']:
             raise RevisionConflict('review the cleaning range against the active alignment')
         document = workbench.with_cleaning(annotations.read())
-    else:
-        document, _ = annotations.read_or_migrate(write=False)
     timestamps = [int(row['timeline_timestamp_ns']) for row in grid]
     bounds = TimeRange(timestamps[0], timestamps[-1] + step)
     ranges = EpisodeBuilder.retained_ranges(bounds, document) if document else [bounds]
@@ -251,13 +251,21 @@ def aligned_session_videos(session: Path, codec: str, timestamp_overlay: bool) -
             if not selected:
                 continue
             for stream in manifest.image_streams:
-                key = stream_column_key(stream.stream_id)
-                rows = [{'filename': str(row[f'{key}.filename']),
-                         'timestamp_ns': int(row[f'{key}.aligned_timestamp_ns'])} for row in selected]
-                if any(Path(row['filename']).name != row['filename'] for row in rows):
-                    raise ValueError(f'Unsafe filename in stream {stream.stream_id}')
-                target = stage / f'{stream.stream_id}.v{revision:04d}.part{number:02d}.mp4'
-                write_video_rows(session / stream.path, target, rows, round(1e9 / step, 6),
+                stream_id = path_component(stream.stream_id)
+                key = stream_column_key(stream_id)
+                frame_root = (session / stream.path).resolve()
+                if not frame_root.is_relative_to(session.resolve()):
+                    raise ValueError(f'frame root escapes the session: {stream_id}')
+                try:
+                    rows = [{'filename': path_component(row[f'{key}.filename']),
+                             'timestamp_ns': int(row[f'{key}.aligned_timestamp_ns'])} for row in selected]
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValueError(f'{stream_id}: invalid preview alignment row: {exc}') from exc
+                for row in rows:
+                    if not (frame_root / row['filename']).resolve().is_relative_to(frame_root):
+                        raise ValueError(f'{stream_id}: frame escapes its root')
+                target = stage / f'{stream_id}.v{revision:04d}.part{number:02d}.mp4'
+                write_video_rows(frame_root, target, rows, round(1e9 / step, 6),
                                  codec, timestamp_overlay, strict=True)
         files = sorted(stage.iterdir())
         if not files:
@@ -267,6 +275,8 @@ def aligned_session_videos(session: Path, codec: str, timestamp_overlay: bool) -
                 raise RevisionConflict('capture, annotation or alignment changed during preview export')
             with publish_job_output():
                 generation = out / 'generations' / uuid4().hex
+                if not generation.resolve().is_relative_to(session.resolve()):
+                    raise ValueError('preview generation escapes the session')
                 generation.parent.mkdir(parents=True, exist_ok=True)
                 record = ArtifactRecord(
                     path=str(out), kind='video', session_id=manifest.session_id,

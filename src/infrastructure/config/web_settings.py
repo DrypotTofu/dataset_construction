@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -38,24 +39,22 @@ class WebSettings:
         """Load persisted settings; never raises (bad file -> defaults)."""
         p = Path(path) if path else SETTINGS_PATH
         s = cls(path=p)
-        source = p
-        if path is None and not p.exists():
-            legacy = runtime_paths.workspace_root() / 'var'
-            source = next((candidate for candidate in (
-                legacy / 'state' / 'web_settings.json', legacy / 'web_settings.json',
-            ) if candidate.is_file()), p)
         try:
-            raw = json.loads(source.read_text(encoding='utf-8'))
+            raw = json.loads(p.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return s
         except (OSError, ValueError):
+            logger.warning('Could not read Web settings from %s', p, exc_info=True)
             return s
         if not isinstance(raw, dict):
+            logger.warning('Expected a Web settings object in %s', p)
             return s
         root = raw.get('sessions_root')
         if isinstance(root, str) and root.strip():
             s.sessions_root = root.strip()
         recent = raw.get('recent_roots')
         if isinstance(recent, list):
-            s.recent_roots = [r for r in recent if isinstance(r, str) and r.strip()]
+            s.recent_roots = cls._recent_roots(recent)
         return s
 
     def save(self) -> None:
@@ -70,10 +69,26 @@ class WebSettings:
     # ----------------------------------------------------------------- write
     def remember(self, root: str | Path) -> None:
         """Remember ``root`` as current + most recent (dedup, most-recent-first)."""
-        r = str(Path(root))
+        r = os.path.abspath(os.path.expanduser(str(root)))
         self.sessions_root = r
-        self.recent_roots = [r] + [x for x in self.recent_roots if x != r]
-        del self.recent_roots[MAX_RECENT:]
+        self.recent_roots = self._recent_roots([r, *self.recent_roots])
+
+    @staticmethod
+    def _recent_roots(values: list) -> list[str]:
+        roots = []
+        seen = set()
+        for value in values:
+            if not isinstance(value, str) or not value.strip():
+                continue
+            root = os.path.abspath(os.path.expanduser(value.strip()))
+            key = os.path.normcase(root)
+            if key in seen:
+                continue
+            seen.add(key)
+            roots.append(root)
+            if len(roots) == MAX_RECENT:
+                break
+        return roots
 
     def existing_recent(self) -> list[str]:
         existing = []

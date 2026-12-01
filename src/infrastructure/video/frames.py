@@ -35,6 +35,7 @@ from infrastructure import runtime_paths
 
 import cv2
 
+from domain.paths import path_component
 from infrastructure.persistence.session_index import FrameGrid, SessionIndex
 
 logger = logging.getLogger(__name__)
@@ -64,7 +65,8 @@ class FrameService:
         root = self.index.root.resolve()
         grid = self.index.frame_grid(session, root=root)
         digest = sha256(repr((grid.grid_path, grid.fingerprint)).encode()).hexdigest()[:24]
-        return grid, self.cache_dir(root) / session / digest
+        cache_root = self.cache_dir(root).resolve()
+        return grid, _contained(cache_root, cache_root / path_component(session) / digest)
 
     def jpeg(self, session: str, cam: str, row: int,
              max_width: int = DEFAULT_MAX_WIDTH) -> bytes:
@@ -74,7 +76,7 @@ class FrameService:
     @staticmethod
     def _jpeg(grid: FrameGrid, cache: Path, cam: str, row: int, max_width: int) -> bytes:
         path = _preview_path(cache, cam, row, max_width)
-        return _jpeg_cached(path, grid.session_dir / cam / grid.filename(cam, row), max_width)
+        return _jpeg_cached(path, _frame_source(grid, cam, row), max_width)
 
     def _batch_jpegs(self, session: str, cam: str, rows: list[int],
                      max_width: int) -> list[tuple[int, bytes]]:
@@ -90,27 +92,12 @@ class FrameService:
 
         return [item for item in _EXECUTOR.map(one, rows) if item is not None]
 
-    def batch(self, session: str, cam: str, rows: list[int],
-              max_width: int = DEFAULT_MAX_WIDTH) -> dict[int, str]:
-        """base64 JPEG map row -> data URI for a prefetch window.
-
-        Rows are encoded in parallel (cold PNG decode + JPEG encode is the
-        dominant cost; OpenCV releases the GIL so a small thread pool gives
-        ~3x throughput and keeps up with 30 fps lookahead preloading).
-        """
-        if not rows:
-            return {}
-        return {row: 'data:image/jpeg;base64,' + _b64(data)
-                for row, data in self._batch_jpegs(session, cam, rows, max_width)}
-
     def batch_bin(self, session: str, cam: str, rows: list[int],
                   max_width: int = DEFAULT_MAX_WIDTH) -> bytes:
         """Binary frame batch: int32 count, then per image int32 row, int32
         length, raw JPEG bytes (little-endian).
 
-        The web player uses this instead of the base64-JSON batch: the client
-        parses the ArrayBuffer and builds Blob/object URLs directly, keeping
-        the main thread free of JSON.parse/base64 work during playback.
+        The player builds Blob URLs directly from the binary response.
         """
         if not rows:
             return struct.pack('<i', 0)
@@ -235,11 +222,11 @@ class PreloadRegistry:
                 return 0
             cam, row = item
             width = widths[cam]
-            path = _preview_path(cache, cam, row, width)
             try:
+                path = _preview_path(cache, cam, row, width)
                 if _has_cached_jpeg(path):
                     return 1
-                source = grid.session_dir / cam / grid.filename(cam, row)
+                source = _frame_source(grid, cam, row)
                 _encode_preview_fname(path, source, width)
                 return int(_has_cached_jpeg(path))
             except (OSError, ValueError, RuntimeError, cv2.error):
@@ -289,17 +276,23 @@ def _append_preload_log(job: dict, message: str) -> None:
         pass
 
 
+def _contained(root: Path, path: Path) -> Path:
+    target = path.resolve()
+    if not target.is_relative_to(root.resolve()):
+        raise ValueError(f'preview path escapes its root: {path}')
+    return target
+
+
+def _frame_source(grid: FrameGrid, cam: str, row: int) -> Path:
+    return _contained(grid.session_dir, grid.session_dir / path_component(cam) / grid.filename(cam, row))
+
+
 def _preview_path(cache: Path, cam: str, row: int, max_width: int) -> Path:
-    return cache / cam / f'w{int(max_width)}' / f'{int(row)}.jpg'
+    return _contained(cache, cache / path_component(cam) / f'w{int(max_width)}' / f'{int(row)}.jpg')
 
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=_BATCH_WORKERS)
 _PRELOAD_EXECUTOR = ThreadPoolExecutor(max_workers=PRELOAD_WORKERS)
-
-
-def _b64(data: bytes) -> str:
-    import base64
-    return base64.b64encode(data).decode('ascii')
 
 
 def _has_cached_jpeg(path: Path) -> bool:

@@ -24,21 +24,32 @@ def kill_process_tree(proc: subprocess.Popen, *, timeout_s: float = KILL_WAIT_S)
     the direct parent would leave camera/encoder workers holding files/devices.
     """
     if sys.platform == 'win32':
+        import ctypes
+
+        if proc.poll() is not None:
+            return
+        encoding = f'cp{ctypes.windll.kernel32.GetOEMCP()}'
         result = subprocess.run(
             ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, encoding='utf-8',
+            stderr=subprocess.STDOUT, text=True, encoding=encoding,
             errors='replace', timeout=timeout_s, check=False,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        if result.returncode != 0:
+        if result.returncode != 0 and proc.poll() is None:
             detail = (result.stdout or '').strip()
             raise RuntimeError(
                 f'taskkill 退出码 {result.returncode}' + (f'：{detail}' if detail else ''))
         return
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        if proc.poll() is not None:
+            return
+        if os.getpgid(proc.pid) == proc.pid:
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
     except ProcessLookupError:
-        pass
+        return
+    proc.wait(timeout=timeout_s)
 
 
 class WindowsProcessTree:

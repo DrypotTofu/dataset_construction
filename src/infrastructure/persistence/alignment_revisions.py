@@ -31,7 +31,7 @@ from typing import Any
 
 from domain.alignment.revision import (
     GRID_SEMANTICS, RevisionConflict, RevisionError, RevisionInfo,
-    RevisionNotFound, timeline_rows_from_grid,
+    RevisionNotFound,
 )
 from infrastructure.persistence.atomic_io import (
     append_jsonl,

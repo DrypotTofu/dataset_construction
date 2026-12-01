@@ -137,12 +137,6 @@ class FrameCallback:
                 self.next_keep_ns += self.grid_interval_ns
         return True
 
-    def __call__(self, frame, timestamp100ns: int, sdk_frame_index: int,
-                 pc_arrival_ns: int) -> None:
-        """Compatibility path for tests and callers without a pixel prefilter."""
-        if self.select(timestamp100ns, sdk_frame_index, pc_arrival_ns):
-            self.enqueue(frame, timestamp100ns, sdk_frame_index, pc_arrival_ns)
-
     def enqueue(self, frame, timestamp100ns: int, sdk_frame_index: int,
                 pc_arrival_ns: int) -> None:
         """Enqueue a frame already accepted by :meth:`select`."""
@@ -174,10 +168,16 @@ class FrameCallback:
             logger.warning('Writer queue full, dropping frame %d', frame_idx)
         self.kept_count += 1
 
+class CaptureOpeningCancelled(Exception):
+    """Capture was stopped before the device opened."""
+
+
 def _open_with_retry(args) -> HwsCapture:
     last_error: Exception | None = None
     attempts = max(1, int(args.open_attempts))
     for attempt in range(1, attempts + 1):
+        if args.stop_event.is_set():
+            raise CaptureOpeningCancelled()
         capture = None
         logger.info('Opening HWS device %s (attempt %d/%d)',
                     args.device_name, attempt, attempts)
@@ -195,13 +195,17 @@ def _open_with_retry(args) -> HwsCapture:
         except (HwsError, OSError, AttributeError) as exc:
             last_error = exc
             if capture is not None:
-                capture.close()
+                try:
+                    capture.close()
+                except (HwsError, OSError, RuntimeError):
+                    logger.warning('HWS device cleanup failed after open failure', exc_info=True)
             logger.warning('HWS device %s did not open (attempt %d/%d): %s',
                            args.device_name, attempt, attempts, exc)
-            if attempt < attempts and not args.stop_event.is_set():
-                args.stop_event.wait(args.open_retry_s)
+            if args.stop_event.is_set() or (
+                    attempt < attempts and args.stop_event.wait(args.open_retry_s)):
+                raise CaptureOpeningCancelled() from exc
     raise HwsError(f'Cannot open HWS device {args.device_name} after {attempts} '
-                   f'attempts: {last_error}')
+                   f'attempts: {last_error}') from last_error
 
 
 def _callback_watchdog_expired(args, callback: FrameCallback,
@@ -291,8 +295,7 @@ def main() -> None:
             threading.Thread(
                 target=writer_loop,
                 args=(frame_queue, writers_done, out_dir, source_name,
-                      args.image_format, args.width, args.height,
-                      args.png_compression, meta_writer, meta_lock, committed, failed),
+                      args.image_format, args.png_compression, meta_writer, meta_lock, committed, failed),
                 kwargs={'status': status},
                 name=f'hws-writer-{i}', daemon=True,
             )
@@ -316,6 +319,9 @@ def main() -> None:
                 healthy = False
                 break
             time.sleep(0.05)
+    except CaptureOpeningCancelled:
+        logger.info('HWS opening cancelled before recording')
+        return
     except Exception as exc:
         logger.error('HWS worker failed: %s', exc, exc_info=True)
         healthy = False

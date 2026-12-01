@@ -1,22 +1,14 @@
-/* datacollection Web platform v0 skeleton — session browse + 3-view frames +
- * IN/OUT trim + status + save (T10 migration baseline). */
+/* Session browsing, capture controls and versioned playback. */
 'use strict';
 
-const LEGACY_CAMERAS = ['camera_arm_2', 'camera_arm_1', 'camera_arm_3'];
-let CAMERAS = LEGACY_CAMERAS;
+let CAMERAS = [];
 const CAMERA_SLOTS = {
-  camera_arm_2: 2,
-  camera_arm_1: 1,
-  camera_arm_3: 3,
   'endoscope.left': 2,
   'endoscope.right': 4,
   'wrist.arm_1': 1,
   'wrist.arm_3': 3,
 };
 const CAMERA_LABELS = {
-  camera_arm_2: '左目内窥镜',
-  camera_arm_1: 'Arm1 腕部',
-  camera_arm_3: 'Arm3 腕部',
   'endoscope.left': '左目内窥镜',
   'endoscope.right': '右目内窥镜',
   'wrist.arm_1': 'Arm1 腕部',
@@ -85,14 +77,11 @@ const state = {
   playClock: 0, // last performance.now() while playing
   playAccum: 0, // fractional row accumulator (time-based advance)
   speed: 1, // 0.5 / 1 / 2 / 4
-  trim: null, // {start_row, end_row}
   status: 'pending',
-  annotations: null,
   alignmentRevision: 0, // active manual revision (0 = automatic baseline)
   annotationRevision: 0, // v2 annotation revision
   stale: null, // {artifacts:[...]} from the backend lineage
   qualityOk: true, // active alignment revision quality gate
-  gridStepNs: null, // one output-grid step (integer ns, from v2 API)
   refreshing: false, // dedupe concurrent alignment.changed refreshes
   motionRows: [],
   motionJoints: {}, // arm -> joint -> degrees (downsampled)
@@ -113,12 +102,10 @@ const state = {
   lastDraw: {}, // cam -> last row actually drawn (render-loop dedup)
   rafId: null, // requestAnimationFrame render-loop handle
   frameController: new AbortController(),
-  legacyReviewLocked: false,
   sessionPreload: null,
   lastMotionRow: -1, // drawMotion throttle: last row the curve drew
   lastMotionAt: 0, // drawMotion throttle: last curve draw timestamp
-  pipelineJob: null, // active pipeline job id (verify/build/video)
-  pipelineTimer: null, // pipeline status poller
+  pipelineJob: null, // active video export job
   settings: null, // /api/settings payload (active data root)
   browse: null, // last /api/fs/list payload (picker state)
   browseTarget: null, // directory the picker would switch to
@@ -135,10 +122,6 @@ const state = {
   acqStopPending: false,
   acqTimer: null, // acquisition status poller
   acqPollRequest: 0,
-  acqLiveTimer: null, // recording-only JPEG sidecar poller
-  acqLiveRequest: 0, // generation: invalidate late responses on stop/reopen
-  acqLiveInFlight: false,
-  acqLiveSignature: '',
   acqWasRecording: false, // true while a run is live (list refresh edge)
   acqSuggestedName: '', // last auto-generated session name (refresh rule)
   pipeOpen: false, // pipeline dialog visibility
@@ -210,11 +193,9 @@ function storeSession(name, info) {
     nRows: info.n_rows || 0,
     row: 0,
     fps: info.fps || 30,
-    gridStepNs: info.grid_step_ns || null,
     alignmentRevision: info.alignment_revision || 0,
     annotationRevision: info.annotation_revision || 0,
     annotations: info.annotations || null,
-    trim: (info.annotations || {}).trim || null,
     qualityOk: info.alignment_quality_ok !== false,
     stale: info.stale || null,
   });
@@ -332,11 +313,10 @@ function toast(text, kind) {
   const el = $('toast');
   el.textContent = text;
   el.className = kind || '';
-  el.hidden = false;
   clearTimeout(state.toastTimer);
   state.toastTimer = setTimeout(
     () => {
-      el.hidden = true;
+      el.textContent = '';
     },
     kind === 'err' ? 12000 : 6000,
   );
@@ -347,6 +327,7 @@ function toast(text, kind) {
 // a same-volume move into <data root>/_trash (instant even for 150 GB, and
 // restorable); permanent deletion is a second, explicit choice.
 async function deleteSessionFlow(name) {
+  const root = state.settings?.root;
   let info;
   try {
     info = await acqJson(`/api/sessions/${encodeURIComponent(name)}/delete-preview`);
@@ -358,19 +339,26 @@ async function deleteSessionFlow(name) {
   const cams = Object.keys(info.cameras || {})
     .map((c) => c.replace('camera_arm_', 'arm'))
     .join(',');
-  const msg =
-    `删除会话 ${name}？\n\n` +
-    `大小：${size}（${info.files} 个文件）\n` +
-    `对齐表：${info.has_alignment ? '有' : '无'}　相机：${cams || '无'}\n` +
-    `评审状态：${info.status}` +
-    (info.trim ? `　IN/OUT：[${info.trim.start_row}, ${info.trim.end_row}]` : '') +
-    `\n\n“确定”继续（下一步再选 回收站 / 永久删除），“取消”什么都不做。`;
-  if (!window.confirm(msg)) return;
-  const permanent = window.confirm(
-    `要怎么删？\n\n` +
-      `“确定” = 永久删除（不可恢复，立刻释放 ${size}）\n` +
-      `“取消” = 移入回收站 _trash（可恢复，但空间要等清空回收站才释放）`,
-  );
+  const dialog = $('session-delete-dialog');
+  if (dialog.open) return;
+  $('session-delete-summary').textContent = [
+    name, size + '（' + info.files + ' 个文件）',
+    '对齐表：' + (info.has_alignment ? '有' : '无'),
+    '相机：' + (cams || '无'), '评审状态：' + info.status,
+  ].join(' · ');
+  dialog.returnValue = 'cancel';
+  const choice = new Promise((resolve) => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue), { once: true });
+  });
+  dialog.showModal();
+  const mode = await choice;
+  if (mode !== 'trash' && mode !== 'permanent') return;
+  if (state.settings?.root !== root) {
+    toast('数据目录已切换，请重新选择要删除的会话', 'err');
+    return;
+  }
+  const permanent = mode === 'permanent';
+  if (permanent && !window.confirm('永久删除 ' + name + '？此操作无法恢复。')) return;
   try {
     const out = await acqJson(
       `/api/sessions/${encodeURIComponent(name)}/delete` +
@@ -647,6 +635,10 @@ function closeRootPicker() {
 }
 
 async function switchRoot(path) {
+  if (acqRunning()) {
+    setDialogMsg('采集正在运行，结束录制后才能切换数据目录', 'err');
+    return;
+  }
   if (window.datacollection?.workbench?.canLeave() === false) return;
   if (!path) return;
   setDialogMsg('切换中…');
@@ -949,11 +941,6 @@ function renderAcqCameras() {
 }
 
 function stopAcqLivePreview(clear = true) {
-  clearTimeout(state.acqLiveTimer);
-  state.acqLiveTimer = null;
-  state.acqLiveRequest += 1;
-  state.acqLiveInFlight = false;
-  state.acqLiveSignature = '';
   if (clear) {
     const grid = $('acq-preview-grid');
     grid.replaceChildren();
@@ -1413,70 +1400,11 @@ async function cleanCache() {
   }
 }
 
-// Generate the camera-anchor alignment table on first open of an unaligned
-// session. POST starts an async job; the progress bar polls /align/status.
-async function ensureAligned(name) {
-  const msg = $('align-status');
-  const bar = $('align-progress');
-  const fill = $('align-progress-fill');
-  const signal = state.frameController.signal;
-  const path = '/api/sessions/' + encodeURIComponent(name) + '/align';
-  const requestSignal = () => AbortSignal.any([signal, AbortSignal.timeout(15000)]);
-  msg.textContent = '正在生成对齐轴（首次打开未对齐会话，自动对齐中）…';
-  bar.hidden = false;
-  fill.style.width = '0%';
-  try {
-    const response = await fetch(path, { method: 'POST', signal: requestSignal() });
-    const body = await response.json().catch(() => ({}));
-    signal.throwIfAborted();
-    if (!response.ok) {
-      const detail = body.detail;
-      const reason =
-        detail?.error ||
-        (typeof detail === 'string' && detail) ||
-        body.error ||
-        `${response.status} ${response.statusText}`;
-      throw new Error(reason);
-    }
-    if (body.status === 'already_aligned') return body;
-    let failures = 0;
-    while (!signal.aborted) {
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      signal.throwIfAborted();
-      let status;
-      try {
-        status = await api(path + '/status', { signal: requestSignal() });
-        if (!['running', 'done', 'error'].includes(status.status))
-          throw new Error(status.error || '对齐任务没有运行');
-        failures = 0;
-      } catch (error) {
-        signal.throwIfAborted();
-        if (++failures >= 5) throw new Error('无法获取对齐状态: ' + error.message);
-        continue;
-      }
-      signal.throwIfAborted();
-      if (status.status === 'done') return status.result;
-      if (status.status === 'error') throw new Error(status.error || '对齐失败');
-      const percent = status.total ? Math.round((status.current / status.total) * 100) : 0;
-      fill.style.width = percent + '%';
-      msg.textContent = (status.message || '对齐中') + '… (' + percent + '%)';
-    }
-    signal.throwIfAborted();
-  } finally {
-    if (!signal.aborted) {
-      msg.textContent = '';
-      bar.hidden = true;
-    }
-  }
-}
-
 // Drop every decoded frame + in-flight preload for the current view. Called on
 // session switch AND on data-root switch (same session name can resolve to
 // different files on another root, so nothing may be reused).
 function clearFrameCache() {
   hidePreloadNotice(state.sessionPreload);
-  $('align-status').textContent = '';
-  $('align-progress').hidden = true;
   state.frameController.abort();
   state.frameController = new AbortController();
   setAlignmentPreview(null);
@@ -1564,9 +1492,7 @@ function renderCameraOptions() {
 function configureCameraViews(info) {
   const views = $('views');
   for (const canvas of views.querySelectorAll('[data-extra-camera]')) canvas.remove();
-  CAMERAS = info.sdk_capture
-    ? Object.keys(info.cameras).filter((camera) => info.cameras[camera])
-    : LEGACY_CAMERAS;
+  CAMERAS = Object.keys(info.cameras || {}).filter((camera) => info.cameras[camera]);
   const used = new Set();
   for (const camera of CAMERAS) {
     let slot = CAMERA_SLOTS[camera];
@@ -1602,17 +1528,14 @@ function resetSessionView() {
   const health = $('session-health');
   if (health) health.hidden = true;
   clearTimeout(state.statusTimer);
+  state.statusTimer = null;
   state.session = null;
   state.nRows = 0;
   state.row = 0;
-  state.annotations = null;
   state.alignmentRevision = 0;
   state.annotationRevision = 0;
   state.stale = null;
   state.qualityOk = true;
-  state.gridStepNs = null;
-  state.trim = null;
-  state.legacyReviewLocked = false;
   state.status = 'pending';
   state.rowStatus = null;
   state.motionRows = [];
@@ -1625,7 +1548,7 @@ function resetSessionView() {
     const cv = $(`cam-${CAMERA_SLOTS[cam]}`);
     if (cv) cv.getContext('2d').clearRect(0, 0, cv.width, cv.height);
   }
-  configureCameraViews({ sdk_capture: false });
+  configureCameraViews({});
   $('session-name').textContent = '未选择会话';
   $('row-info').textContent = '';
   $('status-label').textContent = '';
@@ -1633,10 +1556,6 @@ function resetSessionView() {
   $('slider').max = 0;
   $('slider').value = 0;
   $('time-info').textContent = '';
-  $('trim-info').textContent = '';
-  $('btn-in').disabled = $('btn-out').disabled = true;
-  $('btn-save').disabled = $('btn-next-session').disabled = true;
-  $('status').disabled = true;
   $('arm-tabs').innerHTML = '';
   $('arm-status').innerHTML = '';
   setPipelineEnabled(false);
@@ -1677,22 +1596,12 @@ async function refreshAfterAlignment(reason) {
     state.annotationRevision = info.annotation_revision || 0;
     state.stale = info.stale || null;
     state.qualityOk = info.alignment_quality_ok !== false;
-    state.annotations = info.annotations || state.annotations || {};
-    state.legacyReviewLocked = !!(info.sdk_capture || info.annotation_revision);
-    const trim = state.annotations.trim;
-    state.trim =
-      !state.legacyReviewLocked &&
-      Number.isInteger(trim?.start_row) &&
-      Number.isInteger(trim?.end_row)
-        ? { ...trim }
-        : null;
-    state.status = state.annotations.status || state.status;
+    state.status = info.annotations?.status || state.status;
     state.row = Math.max(0, Math.min(state.row, state.nRows - 1));
     $('slider').max = Math.max(0, state.nRows - 1);
     storeSession(name, info);
     renderSessionHealth(info);
     updateStatusLabel();
-    updateTrimInfo();
     if (state.nRows) startSessionPreload(name);
     await loadMotion(token, name);
     if (!stillCurrent()) return;
@@ -1712,29 +1621,7 @@ function refreshAfterAnnotations(document) {
   if (!document) return;
   state.status = document.status || state.status;
   state.annotationRevision = document.revision || state.annotationRevision;
-  if (document.schema_version === 2 || document.revision) {
-    state.legacyReviewLocked = true;
-    state.trim = null;
-    $('btn-in').disabled =
-      $('btn-out').disabled =
-      $('btn-save').disabled =
-      $('status').disabled =
-        true;
-  }
-  // The legacy page trim is row-based; a v2 document carries ns intervals.
-  // Never copy ns bounds into the row trim UI — the status/revision are what
-  // the main page owns here.
-  if (
-    !state.legacyReviewLocked &&
-    Number.isInteger(document.trim?.start_row) &&
-    Number.isInteger(document.trim?.end_row)
-  ) {
-    state.trim = { ...document.trim };
-  }
   updateStatusLabel();
-  updateTrimInfo();
-  const statusSelect = $('status');
-  if (statusSelect) statusSelect.value = state.status;
   if (datacollectionStore) {
     datacollectionStore.update({
       status: state.status,
@@ -1801,7 +1688,7 @@ function onJobChanged(payload) {
   renderGlobalJob(entry);
   if (entry.id !== state.pipelineJob) {
     if (entry.terminal) {
-      if (['episodes', 'export', 'build', 'video', 'dataset-generate'].includes(entry.kind)) {
+      if (['video', 'dataset-generate'].includes(entry.kind)) {
         loadSessions();
         refreshSessionHealth();
       }
@@ -1859,43 +1746,22 @@ async function selectSession(name) {
     if (cv) cv.getContext('2d').clearRect(0, 0, cv.width, cv.height);
   }
   try {
-    let info = await api(`/api/sessions/${encodeURIComponent(name)}`);
-    if (!stillCurrent()) return; // a late A response must not touch B
-    if (!info.n_rows && !info.sdk_capture) {
-      await ensureAligned(name); // on-demand alignment
-      if (!stillCurrent()) return;
-      info = await api(`/api/sessions/${encodeURIComponent(name)}`);
-      if (!stillCurrent()) return;
-      if (!info.n_rows) throw new Error('对齐生成后仍无可用的对齐表');
-    }
+    const info = await api(`/api/sessions/${encodeURIComponent(name)}`);
+    if (!stillCurrent()) return;
     configureCameraViews(info);
     state.nRows = info.n_rows;
     playbackFps = info.fps || 30;
-    state.gridStepNs = info.grid_step_ns || null;
     state.alignmentRevision = info.alignment_revision || 0;
     state.annotationRevision = info.annotation_revision || 0;
     state.stale = info.stale || null;
     state.qualityOk = info.alignment_quality_ok !== false;
-    state.annotations = info.annotations || {};
-    state.legacyReviewLocked = !!(info.sdk_capture || info.annotation_revision);
-    const trim = state.annotations.trim;
-    state.trim =
-      !state.legacyReviewLocked &&
-      Number.isInteger(trim?.start_row) &&
-      Number.isInteger(trim?.end_row)
-        ? { ...trim }
-        : null;
-    state.status = state.annotations.status || 'pending';
+    state.status = info.annotations?.status || 'pending';
     $('session-name').textContent = name;
     document.querySelectorAll('#session-list li').forEach((li) => {
       li.classList.toggle('active', li.dataset.session === name);
     });
     $('slider').max = Math.max(0, state.nRows - 1);
     $('slider').value = 0;
-    $('btn-in').disabled = $('btn-out').disabled = state.legacyReviewLocked;
-    $('btn-save').disabled = state.legacyReviewLocked;
-    $('status').disabled = state.legacyReviewLocked;
-    $('status').value = state.status;
     $('curve-bar').hidden = false;
     setPipelineEnabled(true);
     storeSession(name, info);
@@ -1913,7 +1779,6 @@ async function selectSession(name) {
     }
     if (!stillCurrent()) return;
     updateStatusLabel();
-    updateTrimInfo();
     buildArmTabs();
     loadSessions(); // refresh badge
   } catch (err) {
@@ -2056,24 +1921,14 @@ function drawMotion() {
       ctx.stroke();
     });
 
-    const markers = [];
-    if (state.trim && state.nRows > 1) {
-      markers.push(
-        [state.trim.start_row, 'rgba(120,220,120,0.9)', [4, 3]],
-        [state.trim.end_row, 'rgba(240,120,120,0.9)', [4, 3]],
-      );
-    }
-    if (state.row >= 0 && state.nRows > 1) markers.push([state.row, '#ffffff', []]);
-    for (const [row, color, dash] of markers) {
-      const x = plot.left + (row / (state.nRows - 1)) * (plot.right - plot.left);
-      ctx.strokeStyle = color;
-      ctx.setLineDash(dash);
+    if (state.nRows > 1) {
+      const x = plot.left + (state.row / (state.nRows - 1)) * (plot.right - plot.left);
+      ctx.strokeStyle = '#ffffff';
       ctx.beginPath();
       ctx.moveTo(x, plot.top);
       ctx.lineTo(x, plot.bottom);
       ctx.stroke();
     }
-    ctx.setLineDash([]);
 
     if (
       state.motionHoverArm === arm &&
@@ -2210,10 +2065,7 @@ window.datacollection ||= {};
 window.datacollection.setAlignmentPreview = setAlignmentPreview;
 
 // ------------------------------------------------------------------ pipeline
-// Run the CLI pipeline steps (verify_alignment / Episode build /
-// images_to_video) as server-side background jobs, poll status, show the log.
-// The controls live in a centred dialog opened from the transport row (next to
-// 保存), because the pipeline runs *after* a review is saved.
+// Preview video export and session metadata.
 function openPipeDialog() {
   $('pipe-dialog').hidden = false;
   state.pipeOpen = true;
@@ -2228,7 +2080,7 @@ function openPipeDialog() {
   } else if (datacollectionJobs) {
     const running = datacollectionJobs
       .activeFor(state.session)
-      .filter((job) => job.kind !== 'adjust-apply');
+      .filter((job) => job.kind === 'video');
     if (running.length) {
       state.pipelineJob = running[0].id;
       pollPipeline(running[0].id);
@@ -2242,15 +2094,13 @@ function closePipeDialog() {
 }
 
 function setPipelineEnabled(on) {
-  for (const id of ['btn-verify', 'btn-build', 'btn-video', 'btn-meta']) {
+  for (const id of ['btn-video', 'btn-meta']) {
     $(id).disabled = !on;
   }
   $('btn-pipe').disabled = !on;
 }
 
 function resetPipeline() {
-  clearTimeout(state.pipelineTimer);
-  state.pipelineTimer = null;
   state.pipelineJob = null;
   $('pipe-status').textContent = '';
   $('pipe-log').hidden = true;
@@ -2274,12 +2124,13 @@ function setPipeMsg(text, kind) {
   el.className = 'dialog-msg' + (kind ? ' ' + kind : '');
 }
 
-function startPipeline(kind, label) {
+function startPreviewVideo() {
+  const label = '导出预览视频';
   if (!state.session) return;
   // Capture identity before the first await. A late response must stay attached
   // to the session that started it, even if the operator has switched sessions.
   const session = state.session;
-  if (state.stale && (state.stale.artifacts || []).length && ['build', 'video'].includes(kind)) {
+  if (state.stale && (state.stale.artifacts || []).length) {
     if (
       !window.confirm(
         '当前对齐版本已使以下派生产物过期：\n' +
@@ -2301,10 +2152,10 @@ function startPipeline(kind, label) {
   $('pipe-log').hidden = true;
   (async () => {
     try {
-      let url = `/api/sessions/${session}/pipeline/${kind}`;
+      const url = `/api/sessions/${encodeURIComponent(session)}/pipeline/video`;
       let r = await fetch(url, { method: 'POST' });
       if (r.status === 409) {
-        // video export without IN/OUT / pipeline during a recording: ask first
+        // Video export can require confirmation for an untrimmed session or active recording.
         let body = {};
         try {
           body = await r.json();
@@ -2341,16 +2192,8 @@ function startPipeline(kind, label) {
         return;
       }
       const job = await r.json();
-      if (job.quality) {
-        if (state.session === session) {
-          const coverage = Number(job.quality.metrics?.coverage || 0);
-          st.textContent = `有效对齐覆盖率 ${(coverage * 100).toFixed(1)}%`;
-          setPipeBadge(label + ' 完成', job.quality.ok ? 'ok' : 'err');
-        }
-        return;
-      }
       if (datacollectionJobs) {
-        datacollectionJobs.start(job, { label, session, kind });
+        datacollectionJobs.start(job, { label, session, kind: 'video' });
       }
       if (state.session === session) {
         state.pipelineJob = job.id;
@@ -2631,16 +2474,25 @@ async function fetchChunk(cam, rows, sess) {
       (previewRows && plan !== state.alignmentPreview)
     )
       return 0;
+    if (buf.byteLength < 4) return 0;
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     const count = dv.getInt32(0, true);
-    let off = 4,
-      added = 0;
+    if (count < 0 || count > rows.length) return 0;
+    const requested = new Set(rows);
+    const frames = new Map();
+    let off = 4;
     for (let i = 0; i < count; i++) {
+      if (off + 8 > buf.byteLength) return 0;
       const row = dv.getInt32(off, true);
       const len = dv.getInt32(off + 4, true);
       off += 8;
-      const bytes = buf.subarray(off, off + len);
+      if (!requested.has(row) || frames.has(row) || len <= 0 || len > buf.byteLength - off) return 0;
+      frames.set(row, buf.subarray(off, off + len));
       off += len;
+    }
+    if (off !== buf.byteLength) return 0;
+    let added = 0;
+    for (const [row, bytes] of frames) {
       if (cache.has(row)) continue;
       const url = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
       const im = new Image();
@@ -2810,27 +2662,6 @@ function drawTimeRuler() {
   }
 }
 
-// Convert either legacy inclusive row ranges or v2 [start_ns, end_ns) ranges
-// to the active display grid. Nanoseconds are never mistaken for row numbers.
-function timelineRangeRows(range) {
-  if (!range || state.nRows < 1) return null;
-  let start, end;
-  if (Number.isFinite(range.start_row) && Number.isFinite(range.end_row)) {
-    start = range.start_row;
-    end = range.end_row;
-  } else if (
-    state.gridStepNs > 0 &&
-    Number.isFinite(Number(range.start_ns)) &&
-    Number.isFinite(Number(range.end_ns))
-  ) {
-    start = Math.floor(Number(range.start_ns) / state.gridStepNs);
-    end = Math.ceil(Number(range.end_ns) / state.gridStepNs) - 1;
-  } else return null;
-  start = Math.max(0, Math.min(state.nRows - 1, Math.round(start)));
-  end = Math.max(0, Math.min(state.nRows - 1, Math.round(end)));
-  return start <= end ? { start, end } : { start: end, end: start };
-}
-
 function renderTimelineTrack() {
   const timeline = $('timeline');
   if (!timeline) return;
@@ -2841,35 +2672,7 @@ function renderTimelineTrack() {
   $('track-label').querySelector('small').textContent = `${playbackFps} Hz`;
   $('playhead').style.left = `${percent}%`;
 
-  const trim = timelineRangeRows(state.trim || (state.annotations && state.annotations.trim));
-  const region = $('trim-region');
-  region.style.display = trim ? 'block' : 'none';
-  if (trim) {
-    region.style.left = `${(trim.start / last) * 100}%`;
-    region.style.width = `${Math.max(0.15, ((trim.end - trim.start) / last) * 100)}%`;
-  }
 
-  const segments =
-    state.annotations && Array.isArray(state.annotations.segments)
-      ? state.annotations.segments
-      : [];
-  $('track-segments').innerHTML = segments
-    .map((segment, index) => {
-      const range = timelineRangeRows(segment);
-      if (!range) return '';
-      const label =
-        segment.instruction ||
-        segment.subtask_id ||
-        (Array.isArray(segment.path) ? segment.path.join(' / ') : '') ||
-        `片段 ${index + 1}`;
-      const left = (range.start / last) * 100;
-      const width = Math.max(0.15, ((range.end - range.start) / last) * 100);
-      return (
-        `<div class="track-segment" style="left:${left}%;width:${width}%" ` +
-        `title="${esc(label)} · row ${range.start}–${range.end}">${esc(label)}</div>`
-      );
-    })
-    .join('');
 }
 
 // Update the playhead: counter, curve marker, cache warming. Rendering is
@@ -2909,11 +2712,14 @@ async function fetchRowStatus(row, expectedSession) {
 }
 
 function scheduleRowStatus(row) {
+  if (state.playing && state.statusTimer != null) return;
   clearTimeout(state.statusTimer);
   const name = state.session;
-  // the side panel is secondary during playback — refresh less often then
   const delay = state.playing ? 400 : 150;
-  state.statusTimer = setTimeout(() => fetchRowStatus(row, name), delay);
+  state.statusTimer = setTimeout(() => {
+    state.statusTimer = null;
+    fetchRowStatus(state.playing ? state.row : row, name);
+  }, delay);
 }
 
 function buildArmTabs() {
@@ -2961,103 +2767,10 @@ function renderArmStatus() {
     .join('');
 }
 
-function setTrim(which) {
-  if (state.legacyReviewLocked || !state.nRows) return;
-  if (!Number.isInteger(state.trim?.start_row) || !Number.isInteger(state.trim?.end_row)) {
-    state.trim = { start_row: state.row, end_row: state.row };
-  }
-  if (which === 'in') state.trim.start_row = state.row;
-  else state.trim.end_row = state.row;
-  if (state.trim.start_row > state.trim.end_row)
-    [state.trim.start_row, state.trim.end_row] = [state.trim.end_row, state.trim.start_row];
-  updateTrimInfo();
-}
-
-function updateTrimInfo() {
-  $('trim-info').textContent = state.trim
-    ? `IN=${state.trim.start_row} OUT=${state.trim.end_row}`
-    : '未设置 IN/OUT';
-  drawMotion();
-  renderTimelineTrack();
-}
-
 function updateStatusLabel() {
   const lbl = $('status-label');
   lbl.textContent = `status: ${state.status}`;
   lbl.className = state.status;
-}
-
-async function saveAnnotations() {
-  const session = state.session;
-  if (!session || state.legacyReviewLocked) return false;
-  if (!Number.isInteger(state.trim?.start_row) || !Number.isInteger(state.trim?.end_row)) {
-    alert('请先设置 IN/OUT');
-    return false;
-  }
-  const signal = state.frameController.signal;
-  const stillCurrent = () => state.session === session && !signal.aborted;
-  const ann = {
-    version: 1,
-    reviewed_by: '',
-    reviewed_at: '',
-    status: state.status,
-    reject_reason:
-      state.status === 'rejected' ? state.annotations?.reject_reason || 'rejected in review' : '',
-    trim: state.trim,
-    segments: Array.isArray(state.annotations?.segments) ? state.annotations.segments : [],
-    flags: Array.isArray(state.annotations?.flags) ? state.annotations.flags : [],
-    notes: typeof state.annotations?.notes === 'string' ? state.annotations.notes : '',
-  };
-  try {
-    const response = await fetch(`/api/sessions/${encodeURIComponent(session)}/annotations`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(ann),
-    });
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok || !result.saved) {
-      const detail = result.detail;
-      throw new Error(
-        (typeof detail === 'string' ? detail : JSON.stringify(detail)) ||
-          `${response.status} ${response.statusText}`,
-      );
-    }
-    if (!stillCurrent()) return false;
-    state.annotations = result.saved;
-    datacollectionStore?.update({
-      annotations: state.annotations,
-      annotationRevision: state.annotationRevision,
-    });
-    emitEvent('annotations.saved', { session, document: result.saved });
-    alert('已保存 annotations.json');
-    loadSessions();
-    return true;
-  } catch (error) {
-    if (stillCurrent()) alert('保存失败: ' + error.message);
-    return false;
-  }
-}
-
-async function nextSession() {
-  // PyQt5 parity (N): save current (if trimmed) then jump to next pending.
-  if (state.trim && state.session) {
-    const ok = await saveAnnotations();
-    if (!ok) return;
-  }
-  let queue;
-  try {
-    queue = await api('/api/review/queue');
-  } catch {
-    alert('无法读取评审队列');
-    return;
-  }
-  const pending = queue.pending || [];
-  const rest = pending.filter((n) => n !== state.session);
-  if (!rest.length) {
-    alert('没有更多待评审会话 (全部 approved/rejected)');
-    return;
-  }
-  await selectSession(rest[0]);
 }
 
 function step(delta) {
@@ -3069,7 +2782,7 @@ function step(delta) {
 // Advance by the session's grid rate so playback follows wall time.
 function playTick() {
   const now = performance.now();
-  const dt = (now - state.playClock) / 1000;
+  const dt = Math.min(0.2, Math.max(0, (now - state.playClock) / 1000));
   state.playClock = now;
   state.playAccum += dt * state.speed * playbackFps;
   const stepN = Math.floor(state.playAccum);
@@ -3132,13 +2845,9 @@ function togglePlay() {
 }
 
 // ---- wire up ----
-$('btn-in').onclick = () => setTrim('in');
-$('btn-out').onclick = () => setTrim('out');
 $('btn-prev').onclick = () => step(-1);
 $('btn-next').onclick = () => step(1);
 $('btn-play').onclick = togglePlay;
-$('btn-save').onclick = saveAnnotations;
-$('btn-next-session').onclick = nextSession;
 // pipeline
 $('btn-pipe').onclick = () => {
   if ($('pipe-dialog').hidden) openPipeDialog();
@@ -3148,9 +2857,7 @@ $('pipe-close').onclick = closePipeDialog;
 $('pipe-dialog').onclick = (e) => {
   if (e.target === $('pipe-dialog')) closePipeDialog();
 };
-$('btn-verify').onclick = () => startPipeline('verify', '验证对齐');
-$('btn-build').onclick = () => startPipeline('build', '构建数据集');
-$('btn-video').onclick = () => startPipeline('video', '导出预览视频');
+$('btn-video').onclick = startPreviewVideo;
 $('btn-meta').onclick = openMetaForm;
 // data-root picker
 $('btn-root').onclick = openRootPicker;
@@ -3249,10 +2956,6 @@ $('slider').onpointerleave = $('slider').onblur = () => {
 };
 $('speed').onchange = (e) => {
   state.speed = parseFloat(e.target.value);
-};
-$('status').onchange = (e) => {
-  state.status = e.target.value;
-  updateStatusLabel();
 };
 $('motion').onpointerdown = (e) => {
   if (e.button !== 0 || !state.nRows) return;

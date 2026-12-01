@@ -26,17 +26,19 @@ python run_acquisition.py --config config/acquisition/default.yaml --duration 30
 
 [默认采集配置](config/acquisition/default.yaml) 使用 HWS HDPro1/HDPro2 的输入帧时间和两台腕部 MVS 相机的 `ExposureEnd` 时间。录制前可在 Web「采集」面板检查相机、ADS、磁盘和会话名称。四路视频首帧成功落盘后，平台会显示正在录制。使用「停止并保存」结束会话。
 
-在数据集工作台完成时间对齐，在「视频清洗」确定统一保留区间，然后进行任务标注、Episode 验收及导出。Web「数据目录」可切换会话根目录及采集输出目录。初始浏览目录为 `data/sessions/`，已有 Web 设置和采集配置中的显式输出路径继续生效。历史 `sessions/` 可从数据目录面板打开。
+在数据集工作台完成时间对齐，在「视频清洗」确定统一保留区间，然后进行任务标注、Episode 验收及导出。Web「数据目录」可切换会话根目录及采集输出目录。初始浏览目录为 `data/sessions/`，已有 Web 设置和采集配置中的显式输出路径继续生效。其他目录中使用当前采集清单和版本化网格的会话也可通过数据目录面板打开。
 
 ```bash
-python -m infrastructure.persistence.legacy_alignment --session data/sessions/<session_name>
+datacollection adjust auto --session data/sessions/<session_name>
 python -m interfaces.cli.verify_alignment --session data/sessions/<session_name>
-datacollection episode build --session data/sessions/<session_name>
-datacollection export run --format lerobot --session data/sessions/<session_name>
+datacollection annotate validate --session data/sessions/<session_name>
+datacollection dataset check --session data/sessions/<session_name>
+datacollection dataset generate --session data/sessions/<session_name> --source-key <source_key> --episode <accepted_episode_id>
 python -m infrastructure.video.images_to_video --session data/sessions/<session_name> --timestamp-overlay
 python -m interfaces.cli.collect_calibration --session data/sessions/<calibration_session> --board 9x6 --square-mm 22.5
 ```
 
+`dataset generate` 使用工作台导出页的来源键和已验收 Episode ID，可重复传入 `--episode`。
 `python -m interfaces.cli` 也可运行统一 CLI。采集硬件绑定、曝光时间语义及实机检查见 [采集指南](docs/guides/acquisition.md)。
 
 ## 项目结构

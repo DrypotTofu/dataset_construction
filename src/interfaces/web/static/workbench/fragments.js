@@ -25,12 +25,11 @@
   class FragmentEditor {
     constructor(payload, api) {
       this.api = api;
-      this.document = payload.document;
+      this.document = structuredClone(payload.document);
       this.baseline = structuredClone(this.document);
       this.base = payload.base_revision;
       this.vocabulary = payload.vocabulary || { tasks: [] };
       this.catalog = payload.catalog || { vocabularies: [], rejected: [] };
-      this.legacyAvailable = payload.legacy_available;
       this.suggestions = payload.suggestions || [];
       this.spec = payload.spec;
       this.bounds = payload.boundaries;
@@ -95,14 +94,14 @@
 
     history(from, to) {
       if (!from.length) return;
-      to.push(this.document);
+      to.push(structuredClone(this.document));
       this.document = from.pop();
       this.selected = null;
       this.api.render();
     }
 
     saved(payload) {
-      this.document = payload.document;
+      this.document = structuredClone(payload.document);
       this.document.exclusion_reasons ||= {};
       this.baseline = structuredClone(this.document);
       this.base = payload.base_revision;
@@ -338,8 +337,6 @@
           ),
         );
       }
-      if (this.legacyAvailable)
-        container.append(button('检查旧行号标注迁移', () => this.api.loadLegacy()));
     }
 
     render(container, streams) {

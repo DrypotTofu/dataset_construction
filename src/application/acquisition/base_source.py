@@ -12,13 +12,12 @@ from __future__ import annotations
 import abc
 import logging
 import threading
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Empty, Queue
 from typing import Any
 
-from domain.acquisition_time import ClockConfig, UnifiedTimestamp
+from domain.acquisition_time import UnifiedTimestamp
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +117,9 @@ class DataSource(abc.ABC):
         self._thread = None
         self._started = False
 
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
     def _run(self) -> None:
         """Wrapper that calls the source-specific loop and handles errors."""
         try:
@@ -125,7 +127,10 @@ class DataSource(abc.ABC):
         except Exception:
             logger.exception('Acquisition loop failed in source %s', self.name)
         finally:
-            self._on_stop()
+            try:
+                self._on_stop()
+            finally:
+                self._stopped_at_ns = self.clock.now_ns() if self.clock else None
 
     @abc.abstractmethod
     def _acquire_loop(self) -> None:
@@ -156,14 +161,14 @@ class DataSource(abc.ABC):
         """
         self._started_at_ns = self.clock.now_ns() if self.clock else None
         self._stopped_at_ns = None
-        self._stop_event.clear()
         try:
-            self._acquire_loop()
-        except Exception:
-            logger.exception('Main-thread acquisition loop failed in source %s', self.name)
+            if not self._stop_event.is_set():
+                self._acquire_loop()
         finally:
-            self._on_stop()
-            self._stopped_at_ns = self.clock.now_ns() if self.clock else None
+            try:
+                self._on_stop()
+            finally:
+                self._stopped_at_ns = self.clock.now_ns() if self.clock else None
 
     def get_writer_keys(self) -> list[str]:
         """Return the keys under which this source's samples should be written.

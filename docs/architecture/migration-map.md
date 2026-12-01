@@ -13,7 +13,7 @@
 | configs/soft_action_30hz.yaml | config/acquisition/examples/soft_action_30hz.yaml |
 | configs/vocabularies/archive/surgical_basic_1.0.0_zh.yaml | config/vocabularies/archive/surgical_basic_1.0.0_zh.yaml |
 | configs/vocabularies/needle_passing.yaml | config/vocabularies/needle_passing.yaml |
-| configs/vocabularies/task_vocabulary.json | config/vocabularies/task_vocabulary.json |
+| configs/vocabularies/task_vocabulary.json | 已退役，改用工作台正式 YAML 词表 |
 | configs/vocabularies/task_vocabulary.yaml | config/vocabularies/task_vocabulary.yaml |
 | make_video.py | src/interfaces/cli/make_video.py |
 | src/datacollection/acquisition/__init__.py | src/application/acquisition/__init__.py |
@@ -51,10 +51,10 @@
 | src/datacollection/alignment/__init__.py | src/application/alignment/__init__.py |
 | src/datacollection/alignment/action_phase.py | src/domain/alignment/action_phase.py |
 | src/datacollection/alignment/adjuster.py | src/application/alignment/adjuster.py |
-| src/datacollection/alignment/align_camera_anchor.py | src/infrastructure/persistence/legacy_alignment.py |
-| src/datacollection/alignment/archive/calibrate_temporal_drift.py | docs/archive/code/alignment/calibrate_temporal_drift.py |
-| src/datacollection/alignment/archive/unify_alignment.py | docs/archive/code/alignment/unify_alignment.py |
-| src/datacollection/alignment/auto_table.py | src/infrastructure/persistence/alignment_table.py |
+| src/datacollection/alignment/align_camera_anchor.py | 已退役，改用 `datacollection adjust auto` |
+| src/datacollection/alignment/archive/calibrate_temporal_drift.py | 已移除归档脚本 |
+| src/datacollection/alignment/archive/unify_alignment.py | 已移除归档脚本 |
+| src/datacollection/alignment/auto_table.py | 已退役，由版本化网格存储读写 |
 | src/datacollection/alignment/camera_anchor.py | src/domain/alignment/camera_anchor.py、src/infrastructure/persistence/alignment_inputs.py |
 | src/datacollection/alignment/columns.py | src/domain/alignment/columns.py |
 | src/datacollection/alignment/matching.py | src/domain/alignment/matching.py |
@@ -64,13 +64,13 @@
 | src/datacollection/analysis/__init__.py | src/application/analysis/__init__.py |
 | src/datacollection/analysis/analyze_gripper.py | src/application/analysis/analyze_gripper.py |
 | src/datacollection/analysis/analyze_session.py | src/application/analysis/analyze_session.py |
-| src/datacollection/analysis/archive/analyze_alignment.py | docs/archive/code/analysis/analyze_alignment.py |
+| src/datacollection/analysis/archive/analyze_alignment.py | 已移除归档脚本 |
 | src/datacollection/annotation_summary.py | src/application/annotation/summary.py |
 | src/datacollection/annotations/__init__.py | src/application/annotation/__init__.py |
 | src/datacollection/annotations/catalog.py | src/infrastructure/config/vocabulary_catalog.py |
 | src/datacollection/annotations/instruments.py | src/domain/instruments.py |
 | src/datacollection/annotations/repository.py | src/infrastructure/persistence/annotations.py |
-| src/datacollection/annotations/task_hierarchy.py | src/domain/task_hierarchy.py、src/infrastructure/config/task_hierarchy.py、src/interfaces/cli/task_hierarchy.py |
+| src/datacollection/annotations/task_hierarchy.py | 已退役，改用工作台词表 |
 | src/datacollection/annotations/validation.py | src/application/annotation/validation.py |
 | src/datacollection/annotations/vocabulary.py | src/infrastructure/config/vocabulary.py |
 | src/datacollection/calibration/__init__.py | src/application/calibration/__init__.py |
@@ -132,17 +132,17 @@
 | src/datacollection/resources/configs/soft_action_30hz.yaml | 由构建生成或移除空包 |
 | src/datacollection/resources/configs/vocabularies/archive/surgical_basic_1.0.0_zh.yaml | 由构建生成或移除空包 |
 | src/datacollection/resources/configs/vocabularies/needle_passing.yaml | 由构建生成或移除空包 |
-| src/datacollection/resources/configs/vocabularies/task_hierarchy.yaml | config/vocabularies/archive/task_hierarchy.yaml |
+| src/datacollection/resources/configs/vocabularies/task_hierarchy.yaml | 已退役，改用工作台词表 |
 | src/datacollection/resources/configs/vocabularies/task_vocabulary.json | 由构建生成或移除空包 |
 | src/datacollection/resources/configs/vocabularies/task_vocabulary.yaml | 由构建生成或移除空包 |
 | src/datacollection/review/__init__.py | src/application/review/__init__.py |
-| src/datacollection/review/common.py | src/application/review/common.py |
-| src/datacollection/review/process_session.py | src/interfaces/cli/process_session.py |
+| src/datacollection/review/common.py | 已移除遗留审核辅助函数 |
+| src/datacollection/review/process_session.py | 已退役，改用数据集工作台 |
 | src/datacollection/review/write_session_meta.py | src/interfaces/cli/write_session_meta.py |
 | src/datacollection/web/__init__.py | src/interfaces/web/__init__.py |
 | src/datacollection/web/acquisition_service.py | src/application/acquisition/control.py、src/infrastructure/process/acquisition.py |
-| src/datacollection/web/align_service.py | src/infrastructure/process/auto_alignment.py |
-| src/datacollection/web/alignment_jobs.py | src/application/alignment/jobs.py |
+| src/datacollection/web/align_service.py | 已退役，改用工作台自动对齐任务 |
+| src/datacollection/web/alignment_jobs.py | 已退役，改用统一后台任务 |
 | src/datacollection/web/app.py | src/interfaces/web/app.py |
 | src/datacollection/web/camera_service.py | src/application/acquisition/preflight.py、src/infrastructure/acquisition/preflight.py |
 | src/datacollection/web/frame_service.py | src/infrastructure/video/frames.py |
@@ -151,7 +151,7 @@
 | src/datacollection/web/pipeline_service.py | src/infrastructure/process/pipeline.py |
 | src/datacollection/web/routers/__init__.py | src/interfaces/web/routers/__init__.py |
 | src/datacollection/web/routers/alignment_v1.py | src/interfaces/web/routers/alignment_v1.py |
-| src/datacollection/web/routers/annotations_v1.py | src/interfaces/web/routers/annotations_v1.py |
+| src/datacollection/web/routers/annotations_v1.py | 已退役，改用工作台标注 API |
 | src/datacollection/web/routers/workbench.py | src/interfaces/web/routers/workbench.py |
 | src/datacollection/web/service_logging.py | src/infrastructure/config/service_logging.py |
 | src/datacollection/web/session_admin.py | src/infrastructure/persistence/session_admin.py |
@@ -159,7 +159,7 @@
 | src/datacollection/web/session_index.py | src/infrastructure/persistence/session_index.py |
 | src/datacollection/web/settings.py | src/infrastructure/config/web_settings.py |
 | src/datacollection/web/static/app.js | src/interfaces/web/static/app.js |
-| src/datacollection/web/static/core/draft-guard.js | src/interfaces/web/static/core/draft-guard.js |
+| src/datacollection/web/static/core/draft-guard.js | 已退役，工作台管理当前预览请求 |
 | src/datacollection/web/static/core/events.js | src/interfaces/web/static/core/events.js |
 | src/datacollection/web/static/core/job-store.js | src/interfaces/web/static/core/job-store.js |
 | src/datacollection/web/static/core/request-gate.js | src/interfaces/web/static/core/request-gate.js |

@@ -11,7 +11,9 @@ from __future__ import annotations
 import argparse
 import logging
 import threading
-import time
+import math
+import signal
+from contextlib import contextmanager
 from infrastructure.runtime_paths import config_path
 
 from infrastructure.acquisition.registry import create_session
@@ -20,6 +22,23 @@ from infrastructure.config.acquisition import load_config
 from infrastructure.config.service_logging import configure_logging
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def interrupt_recording(session):
+    signals = (signal.SIGINT, signal.SIGBREAK) if hasattr(signal, 'SIGBREAK') else (signal.SIGINT,)
+    previous = {signum: signal.getsignal(signum) for signum in signals}
+
+    def request_stop(signum, frame):
+        session.request_stop()
+
+    try:
+        for signum in signals:
+            signal.signal(signum, request_stop)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 def main():
@@ -32,7 +51,7 @@ def main():
     parser.add_argument('--name', type=str, default=None,
                         help='Override session name')
     args = parser.parse_args()
-    if args.duration is not None and args.duration <= 0:
+    if args.duration is not None and (not math.isfinite(args.duration) or args.duration <= 0):
         parser.error('--duration must be positive')
 
     configure_logging(component='acquisition')
@@ -42,51 +61,28 @@ def main():
 
     try:
         session = create_session(cfg)
-        session.start()
+        with interrupt_recording(session):
+            session.start()
+            if args.duration is not None:
+                logger.info('Recording for %.1f seconds...', args.duration)
+            else:
+                logger.info('Recording indefinitely. Press Ctrl-C to stop.')
+            if session.main_thread_sources:
+                timer = None
+                if args.duration is not None:
+                    timer = threading.Timer(args.duration, session.request_stop)
+                    timer.daemon = True
+                    timer.start()
+                try:
+                    session.run_main_thread_sources()
+                finally:
+                    if timer is not None:
+                        timer.cancel()
+                    session.stop(timeout=30)
+            else:
+                session.wait_until_stopped(args.duration)
     except (ADSUnavailableError, RuntimeError, OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from None
-
-    # Check whether any source must run in the main thread.
-    main_thread_sources = session.main_thread_sources
-
-    if main_thread_sources:
-        # For timed recordings with main-thread sources, start a background
-        # timer that calls stop() after the requested duration. The timer must
-        # be started AFTER the cameras have been prepared in the main thread.
-        if args.duration:
-            def _stop_after(seconds: float) -> None:
-                time.sleep(seconds)
-                session.stop()
-
-            timer = threading.Thread(
-                target=_stop_after,
-                args=(args.duration,),
-                name='session-duration-timer',
-                daemon=True
-            )
-            timer.start()
-            logger.info('Recording for %.1f seconds...', args.duration)
-        else:
-            logger.info('Recording indefinitely. Press Ctrl-C to stop.')
-
-        # Run main-thread sources in the main thread. This blocks.
-        try:
-            session.run_main_thread_sources()
-        except KeyboardInterrupt:
-            session.stop()
-
-        if args.duration:
-            timer.join(timeout=1.0)
-    else:
-        if args.duration is not None:
-            logger.info('Recording for %.1f seconds...', args.duration)
-        else:
-            logger.info('Recording indefinitely. Press Ctrl-C to stop.')
-        try:
-            session.wait_until_stopped(args.duration)
-        except RuntimeError as exc:
-            raise SystemExit(str(exc)) from None
-
 
 if __name__ == '__main__':
     main()

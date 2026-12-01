@@ -1,6 +1,7 @@
 """Dataset exporter plugin contract (execution plan section 9.2)."""
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -40,7 +41,7 @@ class DatasetExporter:
     def __init__(self, profile: ExportProfile, *,
                  frame_roots: dict[str, Path] | None = None):
         self.profile = profile
-        self.frame_roots = {str(k): Path(v)
+        self.frame_roots = {str(k): Path(v).resolve()
                             for k, v in (frame_roots or {}).items()}
 
     def prepare(self, episodes: list[EpisodeIR]) -> tuple[list[EpisodeIR],
@@ -59,7 +60,7 @@ class DatasetExporter:
             clean, report = apply_invalid_policy(episode,
                                                  self.profile.on_invalid)
             report['episode_id'] = episode.episode_id
-            report['invalid_alignment_rows'] = episode.metadata.get('invalid_rows', [])
+            report['invalid_alignment_rows'] = deepcopy(episode.metadata.get('invalid_rows', []))
             report['quarantined_windows'] = episode.metadata.get('quarantined_windows', 0)
             reports.append(report)
             prepared.append(clean)
@@ -81,7 +82,7 @@ class DatasetExporter:
             raise FileNotFoundError(
                 f'no frame root configured for stream {stream_id!r}')
         path = (root / frame.filename).resolve()
-        if not path.is_relative_to(root.resolve()):
+        if not path.is_relative_to(root):
             raise ValueError(f'frame reference outside configured root: {frame.filename}')
         if not path.is_file():
             raise FileNotFoundError(f'frame not found: {path}')

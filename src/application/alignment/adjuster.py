@@ -16,7 +16,6 @@ Guarantees
 from __future__ import annotations
 
 import statistics
-from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, ContextManager, Iterable, Protocol
@@ -39,7 +38,6 @@ from domain.adjustments import (
     AdjustmentScope,
     AlignmentStage,
     ManualAdjustment,
-    ScopeError,
     adjustment_from_request,
 )
 from domain.quality import Flags, QualityReport, severity
@@ -68,18 +66,6 @@ def _row_valid(row: dict[str, Any]) -> bool:
     if isinstance(value, bool):
         return value
     return str(value).strip().lower() in ('true', '1', 'yes')
-
-
-@dataclass
-class PreviewComparison:
-    before: AlignmentResult
-    after: AlignmentResult
-    window: tuple[int, int]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {'window': list(self.window),
-                'before': self.before.stats,
-                'after': self.after.stats}
 
 
 class ProcessingProfile(Protocol):
@@ -219,7 +205,7 @@ class AlignmentAdjuster:
             raise AdjustmentError(
                 f'{stream_id}: manual adjustment targets image streams, not '
                 f'{spec.modality!r}')
-        track = track or self.store.load_camera(spec)
+        track = self.store.load_camera(spec) if track is None else track
         raw = str(sample_id).strip()
         try:
             index = int(raw)
@@ -240,7 +226,7 @@ class AlignmentAdjuster:
     def auto_timestamp_for_sample(self, stream_id: str, sample_id: str) -> int:
         spec = self.manifest.require(stream_id)
         track = self.store.load_camera(spec)
-        _, position = self._find_sample(stream_id, sample_id)
+        _, position = self._find_sample(stream_id, sample_id, track=track)
         source_ts = int(track.source_timestamps_ns[position])
         if track.clock_domain == 'host_pc':
             return self.auto_result().clock_fit.predict_ns(source_ts)
@@ -431,15 +417,15 @@ class AlignmentAdjuster:
     def _residual_drift(self, adjustment: ManualAdjustment,
                         targets: Iterable[tuple[str, int]] | None,
                         warnings: list[str]) -> dict[str, Any] | None:
-        if not targets:
-            return None
         deltas = []
-        for sample_id, target_ns in targets:
+        for sample_id, target_ns in targets if targets is not None else ():
             delta = self.calculate_offset(adjustment.anchor_stream_id,
                                           sample_id, int(target_ns))
             deltas.append({'sample_id': str(sample_id),
                            'target_ns': int(target_ns),
                            'delta_ns': int(delta)})
+        if not deltas:
+            return None
         values = [item['delta_ns'] for item in deltas]
         spread = max(values) - min(values)
         threshold = int(round(float(self.profile.get(

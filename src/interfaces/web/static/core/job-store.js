@@ -26,18 +26,20 @@
     const id = job && job.id;
     if (!id) throw new Error('job id missing');
     let entry = entries.get(id);
-    if (!entry) {
+    const startedAt = Number(job.started_at);
+    const nextRun = entry?.terminal && job.status === 'running' && startedAt > entry.startedAt;
+    if (!entry || nextRun) {
       entry = {
         id,
         label: meta.label || labelFor(job),
         session: meta.session || null,
         kind: meta.kind || (job && job.kind) || 'job',
-        status: 'running',
-        terminal: false,
-        startedAt: Number(job.started_at) || Date.now() / 1000,
+        status: job.status || 'running',
+        terminal: job.status === 'done' || job.status === 'error',
+        startedAt: startedAt || Date.now() / 1000,
         elapsedS: job.elapsed_s || null,
-        exitCode: null,
-        error: null,
+        exitCode: job.exit_code ?? null,
+        error: job.error ?? null,
         log: '',
         cancelRequested: false,
         seenAt: Date.now(),
@@ -68,7 +70,7 @@
     if (!entry || entry.terminal || polling.has(id)) return;
     polling.add(id);
     try {
-      const response = await fetch('/api/pipeline/' + encodeURIComponent(id) + '/status');
+      const response = await fetch(endpoint(id, 'status'));
       if (response.status === 404) {
         entry.pollErrors = (entry.pollErrors || 0) + 1;
         if (entry.pollErrors >= 4) {
@@ -116,6 +118,13 @@
     schedule(id);
   }
 
+  const POLL_DELAY_MS = 700;
+  const MAX_POLL_DELAY_MS = 8000;
+
+  function endpoint(id, action) {
+    return '/api/pipeline/' + encodeURIComponent(id) + '/' + action;
+  }
+
   function schedule(id) {
     if (!entries.has(id) || entries.get(id).terminal || timers.has(id) || polling.has(id)) return;
     timers.set(
@@ -123,7 +132,7 @@
       setTimeout(() => {
         timers.delete(id);
         poll(id);
-      }, 700),
+      }, Math.min(MAX_POLL_DELAY_MS, POLL_DELAY_MS * 2 ** (entries.get(id).pollErrors || 0))),
     );
   }
 
@@ -145,30 +154,32 @@
   }
 
   async function cancel(id) {
-    const response = await fetch('/api/pipeline/' + encodeURIComponent(id) + '/cancel', {
-      method: 'POST',
-    });
     const entry = entries.get(id);
-    if (entry) {
-      entry.cancelRequested = response.ok;
-      emit(entry);
+    try {
+      const response = await fetch(endpoint(id, 'cancel'), { method: 'POST' });
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      if (entry) {
+        entry.cancelRequested = true;
+        entry.cancelError = null;
+        emit(entry);
+      }
+      return true;
+    } catch (error) {
+      const message = '任务无法取消：' + error.message;
+      if (entry) {
+        entry.cancelError = message;
+        emit(entry);
+      }
+      throw new Error(message, { cause: error });
     }
-    if (!response.ok) throw new Error('任务无法取消');
-    return true;
   }
 
   async function log(id) {
-    const response = await fetch('/api/pipeline/' + encodeURIComponent(id) + '/log');
+    const response = await fetch(endpoint(id, 'log'));
     if (!response.ok) return '';
     return response.text();
   }
 
-  function clearFinished() {
-    for (const [id, entry] of entries) {
-      if (entry.terminal) entries.delete(id);
-    }
-  }
-
   global.datacollection = global.datacollection || {};
-  global.datacollection.jobs = { start, adopt, get, active, activeFor, cancel, log, clearFinished };
+  global.datacollection.jobs = { start, adopt, get, active, activeFor, cancel, log };
 })(typeof globalThis !== 'undefined' ? globalThis : window);

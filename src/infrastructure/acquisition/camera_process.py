@@ -9,9 +9,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from application.acquisition.base_source import DataSource, UnifiedTimestamp
 from domain.acquisition_naming import source_output_name
+from domain.paths import path_component
 from infrastructure.runtime_paths import (
     WORKSPACE_ROOT_ENV, data_root_key, default_sessions_dir, log_dir, source_dir,
     workspace_root,
@@ -79,6 +81,7 @@ class CameraProcessSource(DataSource):
         self.config = config or CameraProcessConfig()
         self._process: subprocess.Popen | None = None
         self._out_dir: Path | None = None
+        self._unready_dir: Path | None = None
         self._frame_count = 0
 
     @property
@@ -100,9 +103,11 @@ class CameraProcessSource(DataSource):
         return self._process is not None and self._process.poll() is None
 
     def _build_out_dir(self, session_dir: Path | None = None) -> Path:
-        if session_dir is not None:
-            return (session_dir / self.name).resolve()
-        return default_sessions_dir() / self.name
+        root = (session_dir if session_dir is not None else default_sessions_dir()).resolve()
+        directory = (root / path_component(self.name)).resolve()
+        if not directory.is_relative_to(root):
+            raise ValueError(f'{self.name}: camera output escapes the session')
+        return directory
 
     def start(self) -> None:
         """Spawn the camera worker subprocess."""
@@ -111,7 +116,16 @@ class CameraProcessSource(DataSource):
             return
 
         self._out_dir = self._build_out_dir(self._session_dir)
+        if self._unready_dir == self._out_dir and self._out_dir.is_dir():
+            archive_root = self._out_dir.parent / '.failed_camera_starts'
+            if not archive_root.resolve().is_relative_to(self._out_dir.parent):
+                raise ValueError('failed camera archive escapes the session')
+            archive_root.mkdir(exist_ok=True)
+            saved = archive_root / f'{self._out_dir.name}-{uuid4().hex}'
+            self._out_dir.rename(saved)
+            logger.info('Retained unsuccessful startup for %s in %s', self.name, saved)
         self._out_dir.mkdir(parents=True, exist_ok=False)
+        self._unready_dir = self._out_dir
 
         self._started_at_ns = self.clock.now_ns() if self.clock else None
         self._stopped_at_ns = None
@@ -196,6 +210,7 @@ class CameraProcessSource(DataSource):
             self._close_worker_log()
             raise
         self._wait_for_ready()
+        self._unready_dir = None
         self._started = True
 
     def stop(self, timeout: float = 10.0) -> None:
@@ -211,22 +226,23 @@ class CameraProcessSource(DataSource):
             except Exception as e:
                 logger.warning('Could not write stop file: %s', e)
 
-        exit_code: int | None = None
         try:
-            self._process.wait(timeout=timeout)
-            exit_code = self._process.returncode
-            self._relay_worker_log()
-        except subprocess.TimeoutExpired:
-            logger.warning('Worker %s did not stop in time, terminating', self.name)
-            self._process.terminate()
             try:
-                self._process.wait(timeout=2)
-                exit_code = self._process.returncode
-                self._relay_worker_log()
+                exit_code = self._process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                self._process.kill()
-                exit_code = self._process.wait(timeout=2)
-                self._relay_worker_log()
+                logger.warning('Worker %s did not stop in time, terminating', self.name)
+                self._process.terminate()
+                try:
+                    exit_code = self._process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self._process.kill()
+                    exit_code = self._process.wait(timeout=2)
+            self._relay_worker_log()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self._worker_exit_code = self._process.poll()
+            if self._worker_exit_code is None:
+                self._worker_exit_code = -1
+            raise RuntimeError(f'{self.name}: worker could not be stopped') from exc
         finally:
             self._close_worker_log()
 
@@ -293,8 +309,8 @@ class CameraProcessSource(DataSource):
         if self._out_dir is None:
             return
         ready_path = self._out_dir / self.config.ready_file
-        deadline = time.time() + self.config.ready_timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + self.config.ready_timeout
+        while time.monotonic() < deadline:
             if ready_path.exists() and self._process is not None and self._process.poll() is None:
                 logger.info('Worker %s is ready', self.name)
                 return

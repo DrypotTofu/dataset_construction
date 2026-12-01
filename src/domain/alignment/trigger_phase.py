@@ -40,12 +40,14 @@ def actual_anchor_grid(anchor_timestamps_ns: np.ndarray,
                        target_fps: float) -> np.ndarray:
     """Select unique, measured anchor frames nearest to a target-rate grid."""
     anchor = np.asarray(anchor_timestamps_ns, dtype=np.int64)
-    if anchor.size == 0 or target_fps <= 0:
+    if anchor.size == 0 or not math.isfinite(target_fps) or target_fps <= 0:
         raise ValueError('anchor timestamps and a positive target_fps are required')
     others = [np.asarray(track, dtype=np.int64) for track in other_tracks]
     coverage = [anchor, *others]
-    if any(track.size == 0 for track in coverage):
-        raise ValueError('camera tracks must not be empty')
+    if any(track.ndim != 1 or not track.size for track in coverage):
+        raise ValueError('camera tracks must be non-empty timestamp vectors')
+    if any(np.any(track[1:] < track[:-1]) for track in coverage):
+        raise ValueError('camera tracks must be sorted by timestamp')
     period = 1_000_000_000 / target_fps
     origin = int(anchor[0])
     first = max(int(track[0]) for track in coverage)
@@ -69,6 +71,8 @@ def match_camera_group(anchor_timestamps_ns: np.ndarray,
     anchor = np.asarray(anchor_timestamps_ns, dtype=np.int64)
     other_ids = list(other_tracks)
     anchor_id = '__fixed_anchor__'
+    while anchor_id in other_tracks:
+        anchor_id += '_'
     arrays = {anchor_id: anchor, **{
         sid: np.asarray(track, dtype=np.int64) for sid, track in other_tracks.items()}}
     spreads = np.empty(anchor.size, dtype=np.int64)

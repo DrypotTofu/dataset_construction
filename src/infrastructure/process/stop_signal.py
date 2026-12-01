@@ -18,11 +18,11 @@ Both funnel into one ``threading.Event`` so a runner can keep its existing
 from __future__ import annotations
 
 import os
+import math
 import sys
 import threading
 import time
 from pathlib import Path
-from uuid import uuid4
 
 STOP_FILE_POLL_S = 0.5
 # A flag file older than this is treated as a leftover from a previous run and
@@ -43,6 +43,8 @@ class StopSignal:
         self.stop_file = Path(stop_file) if stop_file else None
         self.watch_stdin = bool(watch_stdin)
         self.poll_s = float(poll_s)
+        if not math.isfinite(self.poll_s) or self.poll_s <= 0:
+            raise ValueError('stop signal poll interval must be positive and finite')
         self.event = event or threading.Event()
         self.reason: str | None = None
         self._threads: list[threading.Thread] = []
@@ -84,8 +86,10 @@ class StopSignal:
             self.stop_file.unlink()
             print(f'(removed stale stop file {self.stop_file}, '
                   f'{age:.0f}s old)', flush=True)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as exc:
+            raise OSError(f'cannot remove stale stop flag {self.stop_file}: {exc}') from exc
 
     def triggered(self) -> bool:
         return self.event.is_set()
@@ -117,7 +121,7 @@ class StopSignal:
                     return
             except OSError:
                 pass
-            time.sleep(self.poll_s)
+            self.event.wait(self.poll_s)
 
     def _watch_stdin(self) -> None:
         """Treat EOF/any input on stdin as a stop request.
@@ -142,10 +146,3 @@ def stdin_is_tty() -> bool:
         return sys.stdin is not None and sys.stdin.isatty()
     except (OSError, ValueError):
         return False
-
-
-def new_stop_file(directory: str | Path, tag: str = 'stop') -> Path:
-    """A unique, not-yet-existing stop-file path inside ``directory``."""
-    d = Path(directory)
-    d.mkdir(parents=True, exist_ok=True)
-    return d / f'{tag}_{os.getpid()}_{uuid4().hex}.flag'

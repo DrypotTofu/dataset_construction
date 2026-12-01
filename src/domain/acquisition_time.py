@@ -65,10 +65,8 @@ def get_timestamp_ns(config: ClockConfig | None = None) -> int:
     the same call site can return a TwinCAT-aligned timestamp.
     """
     cfg = config or ClockConfig()
-    if cfg.source == TimestampSource.TWINCAT_MASTER:
-        # In the future this can query TwinCAT via ADS; for now convert host.
-        return host_realtime_ns() + cfg.offset_ns
-    if cfg.source == TimestampSource.MANUAL_OFFSET:
+    # Both modes convert the host clock using a caller-supplied offset.
+    if cfg.source in (TimestampSource.TWINCAT_MASTER, TimestampSource.MANUAL_OFFSET):
         return host_realtime_ns() + cfg.offset_ns
     return host_realtime_ns()
 
@@ -80,8 +78,9 @@ def filetime_to_ns(ft: int) -> int:
 
 def ns_to_datetime(ns: int, tz: datetime.timezone | None = None) -> datetime.datetime:
     """Convert Unix-epoch nanoseconds to a timezone-aware datetime."""
-    dt = datetime.datetime.fromtimestamp(ns / 1e9, tz=tz or datetime.timezone.utc)
-    return dt
+    seconds, nanos = divmod(int(ns), 1_000_000_000)
+    return datetime.datetime.fromtimestamp(seconds, tz=tz or datetime.timezone.utc).replace(
+        microsecond=nanos // 1_000)
 
 
 def ns_to_iso8601(ns: int, tz: datetime.timezone | None = None) -> str:

@@ -23,15 +23,24 @@ from infrastructure.persistence.session_reader import build_session_manifest
 def _camera_clock_fit(path: Path, device: list[int], arrivals: list[int],
                       kind: str, offset: int) -> ClockFit:
     if kind.startswith('mvs_'):
-        with (path.parent / 'clock_sync.csv').open(encoding='utf-8', newline='') as fh:
-            pairs = [(int(row['device_timestamp_ns']), int(row['host_before_ns']),
-                      int(row['host_after_ns'])) for row in csv.DictReader(fh)]
+        latch_path = path.parent / 'clock_sync.csv'
+        try:
+            with latch_path.open(encoding='utf-8-sig', newline='') as fh:
+                pairs = [(int(row['device_timestamp_ns']), int(row['host_before_ns']),
+                          int(row['host_after_ns'])) for row in csv.DictReader(fh)]
+        except (OSError, ValueError, TypeError, KeyError, csv.Error) as exc:
+            raise AlignmentError(f'{latch_path}: invalid MVS clock latch table: {exc}') from exc
         if not pairs or any(after < before for _, before, after in pairs):
             raise AlignmentError(f'{path}: invalid MVS clock latch samples')
         best = min(pairs, key=lambda row: row[2] - row[1])
         limit = max(1_000_000, (best[2] - best[1]) * 3)
-        samples = [(dev, (before + after) // 2 + offset)
-                   for dev, before, after in pairs if after - before <= limit]
+        accepted = {}
+        for dev, before, after in sorted(pairs, key=lambda row: row[2] - row[1]):
+            if after - before <= limit:
+                accepted.setdefault(dev, (before + after) // 2 + offset)
+        samples = sorted(accepted.items())
+        if any(after < before for (_, before), (_, after) in zip(samples, samples[1:])):
+            raise AlignmentError(f'{latch_path}: discontinuous MVS device clock')
         diagnostics = {'min_latch_rtt_ms': (best[2] - best[1]) / 1e6}
     else:
         buckets: dict[int, tuple[int, int]] = {}
@@ -117,8 +126,12 @@ def load_camera_track(session_dir: Path, spec: StreamSpec) -> CameraTrack:
     kind = str(spec.metadata.get('timestamp_source') or '')
     if kind not in ('hws_capture_frame', 'mvs_exposure_end', 'mvs_device_frame'):
         kind = ''
+    session = Path(session_dir).resolve()
+    metadata_path = (session / spec.path / 'metadata.csv').resolve()
+    if not metadata_path.is_relative_to(session):
+        raise AlignmentError(f'{spec.stream_id}: camera metadata escapes the session directory')
     track = _read_camera_metadata(
-        Path(session_dir) / spec.path / 'metadata.csv', kind,
+        metadata_path, kind,
         spec.metadata.get('capture_delay_ns') if kind == 'hws_capture_frame' else None)
     track.stream_id = spec.stream_id
     track.clock_domain = 'host_pc' if track.camera_clock_fit else spec.clock_domain
@@ -137,6 +150,8 @@ def load_arm_track(path: Path, arm_id: int) -> ArmTrack:
         columns = list(reader.fieldnames or ())
         for row in reader:
             try:
+                if 'arm' in columns and int(row.get('arm')) != arm_id:
+                    continue
                 ts = parse_ns(row['timestamp_ns'])
             except (KeyError, TypeError, ValueError):
                 continue
@@ -195,10 +210,9 @@ def load_arm_tracks(manifest: SessionManifest, session_dir: Path) -> dict[int, A
     per_arm = sl.find_per_arm_robot_pose_csvs(Path(session_dir))
     if not arms:
         arms = sorted(per_arm)
-    legacy = sl.legacy_robot_pose_path(Path(session_dir))
     tracks: dict[int, ArmTrack] = {}
     for arm in arms:
-        path = per_arm.get(int(arm)) or legacy
+        path = per_arm.get(int(arm))
         if path is None:
             continue
         tracks[int(arm)] = load_arm_track(path, int(arm))

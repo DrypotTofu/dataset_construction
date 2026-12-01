@@ -67,7 +67,6 @@ def _check_not_busy(index, name: str, pipeline=None, preload=None,
                     acquisition=None) -> None:
     """Refuse to delete a session that something is still using."""
     from infrastructure.process.acquisition import _acquisition
-    from infrastructure.process.auto_alignment import alignment_status
     from infrastructure.process.pipeline import _pipeline
 
     acquisition = acquisition or _acquisition
@@ -81,9 +80,6 @@ def _check_not_busy(index, name: str, pipeline=None, preload=None,
         raise ValueError('有流水线任务在运行（'
                          + '；'.join(j['label'] for j in running)
                          + '），请等待完成后再删除')
-    align = alignment_status(index.session_dir(name))
-    if align.get('status') == 'running':
-        raise ValueError(f'{name} 正在生成对齐表，请等待完成后再删除')
 
 
 def delete_session(index, name: str, permanent: bool = False,
@@ -136,9 +132,9 @@ def trash_entries(index) -> dict:
     entries = []
     if root.is_dir():
         for d in sorted(root.iterdir(), key=lambda p: p.name):
-            if not d.is_dir():
-                continue
             try:
+                if not d.is_dir() or d.resolve() != root.resolve() / d.name:
+                    continue
                 st = d.stat()
             except OSError:
                 continue

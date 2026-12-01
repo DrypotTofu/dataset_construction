@@ -52,7 +52,7 @@ class ClockFit:
             self.relative_intercept + self.slope * (t_dev - int(self.x_origin)))
 
     def is_identity(self, *, atol: float = 1e-9) -> bool:
-        offset = float(self.predict(self.x_origin)) - self.x_origin
+        offset = (self.y_origin - self.x_origin) + self.relative_intercept
         return abs(self.slope - 1.0) <= atol and abs(offset) <= 1.0
 
 

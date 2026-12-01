@@ -72,6 +72,7 @@ class VocabularyCatalog:
     def resolve(self, vocabulary_id: str) -> Vocabulary:
         if not isinstance(vocabulary_id, str) or not vocabulary_id.strip():
             raise VocabularyError('vocabulary_id is required')
+        vocabulary_id = vocabulary_id.strip()
         entries, _ = self.scan()
         matches = [entry for entry in entries
                    if entry.vocabulary.vocabulary_id == vocabulary_id]
@@ -82,22 +83,23 @@ class VocabularyCatalog:
     def resolve_lock(self, lock: dict[str, str]) -> Vocabulary:
         if not isinstance(lock, dict):
             raise VocabularyError('invalid vocabulary lock')
-        expected = {key: str(lock.get(key, ''))
-                    for key in ('vocabulary_id', 'version', 'sha256')}
-        if not all(expected.values()):
+        expected = {key: lock.get(key) for key in ('vocabulary_id', 'version', 'sha256')}
+        if any(not isinstance(value, str) or not value.strip() for value in expected.values()):
             raise VocabularyError('incomplete vocabulary lock')
         # Archived versions are not selectable for new work, but remain readable
         # when an existing annotation lock matches their exact content hash.
+        errors = []
         for path in [*self._yaml_files(self.root), *self._yaml_files(self.root / 'archive')]:
             try:
                 vocabulary = load_formal_vocabulary(path)
-            except VocabularyError:
+            except VocabularyError as exc:
+                errors.append(f'{path}: {exc}')
                 continue
             if vocabulary.lock() == expected:
                 return vocabulary
         raise VocabularyError(
             'locked vocabulary is unavailable or its version/hash does not match: '
-            + str(expected))
+            + str(expected) + (f'; unreadable entries: {errors}' if errors else ''))
 
     def payload(self, selected: dict[str, str] | None = None) -> dict[str, Any]:
         entries, rejected = self.scan()

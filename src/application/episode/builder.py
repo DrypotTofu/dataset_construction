@@ -421,8 +421,6 @@ def require_buildable_review(document: AnnotationDocument, *,
     if document.status == 'rejected' or (
             document.status != 'approved' and not allow_unapproved):
         raise EpisodeBuildError(f'review status {document.status!r} is not eligible')
-    if (document.migrated_from or {}).get('trim_unmapped') and document.trim is None:
-        raise EpisodeBuildError('legacy trim is unresolved')
 
 
 def load_grid_rows(path: str | Path) -> list[dict[str, Any]]:

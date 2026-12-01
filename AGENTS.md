@@ -12,7 +12,9 @@
   sessions and defines the data-source contract. `alignment/`, `review/`,
   `annotation/`, `episode/`, and `export/` coordinate the dataset workflow.
   `analysis/`, `calibration/`, and `jobs/` hold analysis, calibration, and
-  background task logic. Application code depends on domain contracts and its
+  background task logic. The workbench is the entry point for cleaning,
+  annotation, Episode acceptance, and export. The CLI exposes `adjust`,
+  `annotate validate`, and `dataset check/generate`. Application code depends on domain contracts and its
   own ports. Wire concrete adapters in infrastructure or at an entry point.
 - `src/infrastructure/` implements integrations. `acquisition/` contains HWS,
   MVS, TwinCAT, and offline reserved-arm adapters, plus camera workers and
@@ -35,7 +37,7 @@
 - `config/acquisition/` holds the production YAML and hardware examples.
   `config/processing/` holds alignment and cleanup parameters.
   `config/exporters/` holds LeRobot profiles. `config/vocabularies/` holds
-  annotation vocabularies and archived versions. [Configuration index](config/README.md)
+  workbench vocabularies and versions retained for annotation locks. [Configuration index](config/README.md)
 - `docs/architecture/` explains module boundaries and records migrations.
   `docs/guides/` covers acquisition, runtime paths, and troubleshooting.
   `docs/reference/` contains annotation and kinematics references.

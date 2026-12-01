@@ -125,14 +125,13 @@ camera_anchor_alignment/camera_anchor_alignment.csv
 
 ### 5.3 修复
 
-`infrastructure.persistence.session_detect.alignment_location()` 的读取顺序调整为：
+`infrastructure.persistence.session_detect.versioned_grid()` 当前按以下顺序读取：
 
 1. 当前人工修订版本；
 2. 自动对齐网格；
-3. 可用的版本化网格；
-4. 最后才回退旧版 CSV。
+3. 可用的其他版本化网格。
 
-这样既保留旧会话读取能力，也避免旧文件遮蔽新版对齐结果。
+固定三相机的旧表读取已退役。使用当前采集清单录制的会话若尚无版本化网格，可在工作台运行自动对齐。
 
 ## 6. MVS 腕部相机运行库问题
 
@@ -250,7 +249,7 @@ DATACOLLECTION_ADS_DIR
 
 ### 8.1 预览草稿失效
 
-参考行切换、参考行手动输入或取消草稿时，必须递增 DraftGuard revision。否则旧参考行的异步预览可能在新参考行上启用“确认并重建”。
+参考行切换、参考行手动输入或取消草稿时，工作台递增预览请求序号。异步响应返回后按序号确认当前草稿，避免旧响应在新参考行上启用“确认并重建”。
 
 当前规则：只有仍属于当前草稿的预览才允许确认。
 

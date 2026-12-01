@@ -3,76 +3,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from application.export.profiles import ExportProfile
-from infrastructure.exporters import create_exporter
-from infrastructure.exporters.open_h import OpenHExporter
-from application.export.validation import InvalidDataError
 from application.episode.builder import EpisodeBuildError
 from infrastructure.persistence.atomic_io import atomic_write_json
 from application.jobs.execution import report_job_progress
 from infrastructure.persistence.input_snapshot import input_snapshot
-from application.export.workbench import DatasetWorkbench, WorkbenchConflict
+from application.export.workbench import WorkbenchConflict
 from infrastructure.persistence.workbench import create_dataset_workbench
 from interfaces.cli.artifacts import _artifact_output
-from interfaces.cli.episode import _build_episodes
 from infrastructure.persistence.episode_artifacts import write_episodes
 from interfaces.cli.session import _profile, _session
-
-
-def cmd_export(args) -> int:
-    snapshot = input_snapshot(_session(args))
-    adjuster, spec, result, doc, revision = _build_episodes(args)
-    if not result.episodes or not any(episode.samples for episode in result.episodes):
-        raise ValueError('No exportable episodes were built')
-    dataset_section = dict(adjuster.profile.dataset)
-    if args.format:
-        dataset_section['format'] = args.format
-    dataset_section['episode_granularity'] = spec.episode_granularity
-    dataset_section['instruction_level'] = spec.instruction_level
-    dataset_section['on_invalid'] = spec.on_invalid
-    dataset_section['fps'] = spec.fps
-    image_sizes = {}
-    for camera in adjuster.manifest.image_streams:
-        width = (camera.metadata or {}).get('width')
-        height = (camera.metadata or {}).get('height')
-        if width and height:
-            image_sizes[camera.stream_id] = (int(height), int(width))
-        elif dataset_section['format'] == 'lerobot':
-            from PIL import Image
-            first = next((sample.frames[camera.stream_id]
-                          for episode in result.episodes for sample in episode.samples
-                          if camera.stream_id in sample.frames), None)
-            if first is None:
-                raise ValueError(f'No exportable frames for {camera.stream_id}')
-            root = (adjuster.session_dir / camera.path).resolve()
-            path = (root / first.filename).resolve()
-            if not path.is_relative_to(root):
-                raise InvalidDataError(f'frame reference outside configured root: {first.filename}')
-            with Image.open(path) as image:
-                image_sizes[camera.stream_id] = (image.height, image.width)
-    dataset_section['image_sizes'] = image_sizes
-    allowed = set(ExportProfile.__dataclass_fields__)  # type: ignore[attr-defined]
-    profile = ExportProfile.from_dict(
-        {k: v for k, v in dataset_section.items() if k in allowed})
-    frame_roots = {s.stream_id: adjuster.session_dir / s.path
-                   for s in adjuster.manifest.image_streams}
-    exporter = (OpenHExporter(profile, frame_roots=frame_roots)
-                if profile.format == 'open_h'
-                else create_exporter(profile, frame_roots=frame_roots))
-    if args.action == 'plan' or args.dry_run:
-        plan = exporter.plan(result.episodes)
-        print(json.dumps(plan.to_dict(), ensure_ascii=False, indent=2))
-        return 0
-    with _artifact_output(args, adjuster, doc, snapshot, 'dataset_export') as (out, stage):
-        if stage is None:
-            print(json.dumps({'out': str(out), 'reused': True}))
-            return 0
-        report = exporter.export(result.episodes, stage)
-    report['out'] = str(out)
-    if report.get('file'):
-        report['file'] = str(out / Path(report['file']).name)
-    print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
-    return 0
 
 
 def cmd_generate(args) -> int:

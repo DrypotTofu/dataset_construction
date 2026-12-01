@@ -63,6 +63,9 @@ def record(args) -> None:
     cameras = _camera_specs(args.camera)
     packet_delays = _packet_delays(args.packet_delay_ticks)
     stream_ids = [camera['stream_id'] for camera in cameras]
+    unknown_delays = set(packet_delays) - set(stream_ids)
+    if unknown_delays:
+        raise ValueError(f'unknown streams in packet delays: {sorted(unknown_delays)}')
     done = threading.Event()
     writers_done = threading.Event()
     errors = []
@@ -171,12 +174,11 @@ def record(args) -> None:
                 writer = threading.Thread(
                     target=writer_loop,
                     args=(channel['frames'], writers_done, channel['out'], channel['stream_id'],
-                          args.image_format, 0, 0, args.png_compression,
+                          args.image_format, args.png_compression,
                           channel['meta'], channel['meta_lock'],
                           lambda channel=channel: committed(channel), failed),
                     kwargs={'status': status}, daemon=True)
                 channel['writers'].append(writer)
-                writer.start()
 
         started = time.monotonic()
 
@@ -281,11 +283,14 @@ def record(args) -> None:
         readers = [threading.Thread(target=read_channel, args=(channel,),
                                     name=f"{channel['stream_id']}-reader", daemon=True)
                    for channel in channels]
-        for reader in readers:
-            reader.start()
         broadcaster = threading.Thread(target=broadcast, name='action-command-30hz', daemon=True)
-        broadcaster.start()
         try:
+            for channel in channels:
+                for writer in channel['writers']:
+                    writer.start()
+            for reader in readers:
+                reader.start()
+            broadcaster.start()
             while not done.is_set() and not stop.exists():
                 if args.duration is not None and time.monotonic() - started >= args.duration:
                     break
@@ -294,13 +299,14 @@ def record(args) -> None:
             done.set()
             # The recorder bounds shutdown of this worker process. Keep the
             # SDK and output handles alive until all their users have exited.
-            broadcaster.join()
-            for reader in readers:
-                reader.join()
+            for producer in [broadcaster, *readers]:
+                if producer.ident is not None:
+                    producer.join()
             writers_done.set()
             for channel in channels:
                 for writer in channel['writers']:
-                    writer.join()
+                    if writer.ident is not None:
+                        writer.join()
 
     if errors:
         raise MVSError(f'Action Command capture failed: {errors[0]}') from errors[0]

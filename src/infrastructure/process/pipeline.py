@@ -39,9 +39,12 @@ def _terminate_worker(proc: subprocess.Popen) -> int:
     try:
         kill_process_tree(proc, timeout_s=KILL_WAIT_S)
     except (OSError, subprocess.SubprocessError, RuntimeError):
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=KILL_WAIT_S)
+        try:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=KILL_WAIT_S)
+        except (OSError, subprocess.SubprocessError):
+            logger.warning('Fallback process cleanup failed for %s', proc.pid, exc_info=True)
         raise
     return proc.wait(timeout=KILL_WAIT_S)
 
@@ -66,13 +69,17 @@ class PipelineJobs:
     def start(self, kind: str, label: str, argv: list[str],
               log_root: Path | None = None, *, session: Path | None = None,
               data_root: Path | None = None,
-              idempotency_key: str | None = None, config_hash: str = '') -> dict:
+              idempotency_key: str | None = None, config_hash: str = '',
+              reuse_succeeded: bool = True) -> dict:
+        if not argv or not isinstance(argv[0], str) or not argv[0] or argv[0].startswith('-'):
+            raise ValueError('pipeline requires a Python module name')
         store = self._store(log_root, data_root)
         store.recover()
         job, created = store.create(
             kind, session=str(session) if session else None,
             params={'label': label, 'argv': argv},
-            idempotency_key=idempotency_key, config_hash=config_hash)
+            idempotency_key=idempotency_key, config_hash=config_hash,
+            reuse_succeeded=reuse_succeeded)
         if created:
             threading.Thread(target=self._watch,
                              args=(store, job, argv),
@@ -148,16 +155,24 @@ class PipelineJobs:
                                         stdout=log, stderr=subprocess.STDOUT, env=env,
                                         **process_group_kwargs())
                 try:
+                    heartbeat_failed = False
                     while True:
                         try:
                             code = proc.wait(timeout=1)
                             break
                         except subprocess.TimeoutExpired:
-                            with file_lock(store.jobs_dir / 'index'):
-                                latest = store.get(job.id)
-                                cancelled = latest is None or not latest.active or latest.cancel_requested
-                                if not cancelled:
-                                    store.heartbeat(latest)
+                            try:
+                                with file_lock(store.jobs_dir / 'index', timeout_s=0.5):
+                                    latest = store.get(job.id)
+                                    cancelled = latest is None or not latest.active or latest.cancel_requested
+                                    if not cancelled:
+                                        store.heartbeat(latest)
+                            except OSError:
+                                if not heartbeat_failed:
+                                    logger.warning('Pipeline heartbeat failed for %s', job.id, exc_info=True)
+                                heartbeat_failed = True
+                                continue
+                            heartbeat_failed = False
                             if cancelled:
                                 code = _wait_for_cancellation(proc)
                                 break

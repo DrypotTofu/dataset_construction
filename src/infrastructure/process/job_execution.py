@@ -43,7 +43,7 @@ class FileJobExecution:
         with file_lock(self.store.jobs_dir / 'index'):
             self._running_job()
             yield
-            latest = self.store.get(self.job_id)
+            latest = self._running_job()
             latest.result = {**(latest.result or {}), 'published': True}
             self.store.save(latest)
 

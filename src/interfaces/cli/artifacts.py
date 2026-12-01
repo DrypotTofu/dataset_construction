@@ -6,7 +6,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from infrastructure.persistence.alignment_revisions import RevisionConflict
 from infrastructure.persistence.annotations import AnnotationRepository
-from infrastructure.persistence.atomic_io import file_lock, sha256_json
+from domain.fingerprints import sha256_json
+from infrastructure.persistence.atomic_io import file_lock
 from application.jobs.execution import current_job_id, publish_job_output
 from infrastructure.persistence.input_snapshot import input_snapshot
 from infrastructure.persistence.lineage import ArtifactRecord, read_lineage, write_lineage
@@ -63,9 +64,7 @@ def _artifact_output(args, adjuster, doc, snapshot, kind, *, check_publication=N
                     adjuster.store.revision_dir(snapshot['alignment_revision'])
                     if snapshot['alignment_revision'] else session / 'alignment' / 'auto'),
                     **common),
-                ArtifactRecord(kind='annotation', path=str(
-                    annotation.path if annotation.exists() else annotation.legacy_path),
-                    **common),
+                ArtifactRecord(kind='annotation', path=str(annotation.path), **common),
             ]
             record = ArtifactRecord(path=str(target), kind=kind, **common,
                                     config_hash=adjuster.config_hash,

@@ -55,7 +55,7 @@ def validate_document(doc: AnnotationDocument, *,
             problems.append(
                 f'task_id {task_id!r} is not in the controlled vocabulary '
                 f'(known: {vocabulary.task_ids()})')
-        elif doc.task and (strict_instruction_text or doc.task.instruction_id != f'{task_id}.task'):
+        elif doc.task:
             expected = vocabulary.resolve_instruction([task_id], doc.task.instruction_id)
             if expected is None:
                 problems.append(f'task instruction_id {doc.task.instruction_id!r} does not resolve')
@@ -102,9 +102,11 @@ def segments_overlap(segments: list[SegmentAnnotation]) -> list[tuple[int, int]]
     """Index pairs of overlapping segments."""
     out = []
     ordered = sorted(enumerate(segments), key=lambda item: item[1].start_ns)
-    for (ia, a), (ib, b) in zip(ordered, ordered[1:]):
-        if b.start_ns < a.end_ns:
-            out.append((ia, ib))
+    active: list[tuple[int, SegmentAnnotation]] = []
+    for index, segment in ordered:
+        active = [(i, other) for i, other in active if segment.start_ns < other.end_ns]
+        out.extend((i, index) for i, _ in active)
+        active.append((index, segment))
     return out
 
 

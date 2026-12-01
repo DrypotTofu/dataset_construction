@@ -19,7 +19,7 @@ import argparse
 import json
 from pathlib import Path
 
-from application.review.session_metadata import DEFAULT_TEMPLATE, TASK_TYPES
+from application.review.session_metadata import TASK_TYPES, metadata_problems, new_session_metadata
 from infrastructure.persistence.atomic_io import atomic_write_json
 from infrastructure.persistence.session_metadata import merge_into_session_json
 
@@ -45,6 +45,8 @@ def interactive_prompt(meta: dict) -> dict:
     # be pre-filled, but episode building always takes the TwinCAT-measured
     # instrument_type as the source of truth.
     instr = meta.get('instruments') or {}
+    if not isinstance(instr, dict):
+        raise ValueError('instruments must be a dict')
     instr_hint = ','.join(f'{k}={v}' for k, v in instr.items()) if instr else ''
     instr_str = _ask('instruments (optional, e.g. arm_1=圆头抓取钳,arm_3=持针钳; '
                      'measured value wins at build time)', instr_hint)
@@ -66,10 +68,10 @@ def load_json_input(path: Path, template: dict) -> dict:
         raise ValueError(f'{path}: {exc}') from exc
     if not isinstance(data, dict):
         raise ValueError(f'{path}: expected a JSON object')
-    meta = dict(template)
-    # Only copy fields that exist in the template; extra input keys are dropped
-    # so session_meta.json always matches the known schema.
-    meta.update({k: v for k, v in data.items() if k in template})
+    unknown = set(data) - template.keys()
+    if unknown:
+        raise ValueError(f'{path}: unknown session metadata fields: {sorted(unknown)}')
+    meta = {**template, **data}
     return meta
 
 
@@ -84,32 +86,34 @@ def main() -> int:
     args = parser.parse_args()
 
     session_dir = args.session
-    if not session_dir.exists():
+    if not session_dir.is_dir():
         print(f'ERROR: session dir not found: {session_dir}')
         return 1
 
     out = session_dir / 'session_meta.json'
-    template = dict(DEFAULT_TEMPLATE)
-    if args.json:
-        try:
+    template = new_session_metadata()
+    try:
+        if args.json:
             meta = load_json_input(args.json, template)
-        except ValueError as exc:
-            parser.error(str(exc))
-    else:
-        if out.is_file():
-            saved = json.loads(out.read_text(encoding='utf-8'))
-            if not isinstance(saved, dict):
-                parser.error(f'Expected session metadata object in {out}')
-            template.update(saved)
-        meta = interactive_prompt(template)
+        else:
+            if out.is_file():
+                template = load_json_input(out, template)
+            meta = interactive_prompt(template)
+        if problems := metadata_problems(meta):
+            raise ValueError(', '.join(problems))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
     if not meta.get('task_instruction'):
         print('WARNING: task_instruction is empty — fill it at collection time!')
 
-    atomic_write_json(out, meta)
-    print(f'Written: {out}')
-    if args.merge_session_json:
-        merge_into_session_json(session_dir, meta)
+    try:
+        atomic_write_json(out, meta)
+        print(f'Written: {out}')
+        if args.merge_session_json:
+            merge_into_session_json(session_dir, meta)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     return 0
 
 

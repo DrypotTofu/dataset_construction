@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Iterable, Sequence
 
 NS_PER_MS = 1_000_000
@@ -27,9 +28,15 @@ class TimelineError(ValueError):
     """Invalid timeline / time range."""
 
 
-def ms_to_ns(value: float) -> int:
+def ms_to_ns(value: int | float | str) -> int:
     """Convert milliseconds to integer nanoseconds (half-up rounding)."""
-    return int(round(float(value) * NS_PER_MS))
+    try:
+        nanos = Decimal(str(value)).scaleb(6)
+        if not nanos.is_finite():
+            raise ValueError('non-finite milliseconds')
+        return int(nanos.to_integral_value(rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError, OverflowError) as exc:
+        raise TimelineError(f'invalid millisecond value: {value!r}') from exc
 
 
 def ns_to_ms(value: int) -> float:
@@ -155,8 +162,8 @@ class TimelineSample:
             raise TimelineError(
                 f'{self.stream_id}: aligned_timestamp_ns '
                 f'{self.aligned_timestamp_ns} != auto+manual ({expected})')
-        if self.alignment_error_ms < 0:
-            raise TimelineError('alignment_error_ms must be >= 0')
+        if not 0 <= self.alignment_error_ms < float('inf'):
+            raise TimelineError('alignment_error_ms must be finite and >= 0')
         if not isinstance(self.quality_flags, tuple):
             object.__setattr__(self, 'quality_flags',
                                tuple(str(f) for f in self.quality_flags))
@@ -271,11 +278,7 @@ class Timeline:
         the median grid step after the last row when available.
         """
         grid = self.grid_timestamps_ns
-        if len(grid) > 1:
-            step = int(round((grid[-1] - grid[0]) / (len(grid) - 1)))
-        else:
-            step = 0
-        return TimeRange(grid[0], grid[-1] + max(step, 1))
+        return TimeRange(grid[0], grid[-1] + _median_step(grid))
 
     def row_index_at(self, ts_ns: int) -> int:
         """Nearest grid row index for ``ts_ns`` (bisect, integer only)."""
@@ -318,11 +321,12 @@ class Timeline:
         if len(grid) != self.row_count:
             problems.append(
                 f'grid_size {self.row_count} != distinct timestamps {len(grid)}')
-        for stream_id in self.streams():
-            seq = [s.timeline_timestamp_ns for s in self.samples_for(stream_id)]
-            if any(b < a for a, b in zip(seq, seq[1:])):
-                problems.append(f'{stream_id}: timestamps not monotonic')
+        seen = set()
         for sample in self.samples:
+            key = (sample.timeline_timestamp_ns, sample.stream_id)
+            if key in seen:
+                problems.append(f'{sample.stream_id}@{sample.timeline_timestamp_ns}: duplicate sample')
+            seen.add(key)
             if not sample.valid and not sample.quality_flags:
                 problems.append(
                     f'{sample.stream_id}@{sample.timeline_timestamp_ns}: '
@@ -333,6 +337,14 @@ class Timeline:
 def sequence_midpoint(a: int, b: int) -> int:
     """Integer midpoint without float precision loss."""
     return int(a) + (int(b) - int(a)) // 2
+
+
+def _median_step(grid: Sequence[int]) -> int:
+    steps = sorted(b - a for a, b in zip(grid, grid[1:]))
+    count = len(steps)
+    if not count:
+        return 1
+    return max(1, (steps[(count - 1) // 2] + steps[count // 2]) // 2)
 
 
 def ranges_from_flags(samples: Sequence[TimelineSample],
@@ -352,11 +364,7 @@ def ranges_from_flags(samples: Sequence[TimelineSample],
     if not by_ts:
         return []
     grid = sorted(by_ts)
-    if len(grid) > 1:
-        step = int(round((grid[-1] - grid[0]) / (len(grid) - 1)))
-    else:
-        step = 0
-    step = max(step, 1)
+    step = _median_step(grid)
     out: list[TimeRange] = []
     start: int | None = None
     for i, ts in enumerate(grid):

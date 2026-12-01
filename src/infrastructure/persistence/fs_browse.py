@@ -82,7 +82,7 @@ def _windows_drives() -> list[str]:
 
 
 def looks_like_session(p: Path) -> bool:
-    """Same predicate as the session index (legacy CSV or versioned grid)."""
+    """Use the same session predicate as the sidebar."""
     return session_detect.looks_like_session(p)
 
 
@@ -122,7 +122,7 @@ def count_sessions(p: Path) -> int | None:
             for index, entry in enumerate(entries):
                 if index >= COUNT_CHILD_CAP:
                     return None
-                if entry.is_dir():
+                if not entry.name.startswith(("_", ".")) and entry.is_dir():
                     children.append(Path(entry.path))
     except OSError:
         return None
@@ -158,7 +158,7 @@ def list_dir(path: str | Path, include_files: bool = False) -> dict:
                 entries.append({'name': d.name, 'path': str(d), 'type': 'file'})
             continue
         if d.name.startswith('_') or d.name.startswith('.'):
-            continue                     # _web_preview / _web_logs / dot dirs
+            continue
         entry = {'name': d.name, 'path': str(d), 'type': 'dir',
                  'is_session': looks_like_session(d)}
         if not entry['is_session']:

@@ -16,8 +16,7 @@ from infrastructure.process.job_execution import run_operation
 from application.export.workbench import WorkbenchConflict
 from interfaces.cli.alignment import _add_adjust_args, cmd_adjust
 from interfaces.cli.annotation import _add_annotate_args, cmd_annotate
-from interfaces.cli.episode import _add_episode_args, cmd_episode
-from interfaces.cli.export import cmd_export, cmd_generate, cmd_quality
+from interfaces.cli.export import cmd_generate, cmd_quality
 from interfaces.cli.session import _add_profile, _job_params, _profile, _session, cmd_manifest
 
 
@@ -56,35 +55,11 @@ def build_parser() -> argparse.ArgumentParser:
         _add_profile(p)
     adjust.set_defaults(func=cmd_adjust)
 
-    annotate = sub.add_parser('annotate', help='migrate/validate annotations')
+    annotate = sub.add_parser('annotate', help='validate saved workbench annotations')
     annotate_sub = annotate.add_subparsers(dest='action', required=True)
-    migrate = annotate_sub.add_parser('migrate')
-    _add_annotate_args(migrate)
-    migrate.add_argument('--write', action='store_true',
-                         help='write annotations/annotations.json')
     validate = annotate_sub.add_parser('validate')
     _add_annotate_args(validate)
     annotate.set_defaults(func=cmd_annotate)
-
-    episode = sub.add_parser('episode', help='build internal episode IR')
-    episode_sub = episode.add_subparsers(dest='action', required=True)
-    build = episode_sub.add_parser('build')
-    _add_episode_args(build)
-    build.add_argument('--out', default=None)
-    build.add_argument('--dry-run', action='store_true')
-    build.add_argument('--allow-unapproved', action='store_true',
-                       help='allow draft/pending annotations in dry-run only')
-    episode.set_defaults(func=cmd_episode)
-
-    export = sub.add_parser('export', help='plan/run a dataset export')
-    export_sub = export.add_subparsers(dest='action', required=True)
-    for name in ('plan', 'run'):
-        p = export_sub.add_parser(name)
-        _add_episode_args(p)
-        p.add_argument('--format', choices=['lerobot', 'open_h'], default=None)
-        p.add_argument('--out', default=None)
-        p.add_argument('--dry-run', action='store_true')
-    export.set_defaults(func=cmd_export)
 
     dataset = sub.add_parser('dataset', help='generate a dataset from accepted Episodes')
     dataset_sub = dataset.add_subparsers(dest='action', required=True)
@@ -105,9 +80,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         action = (args.command, getattr(args, 'action', None))
-        if action in (('adjust', 'apply'), ('adjust', 'auto'), ('episode', 'build'),
-                      ('export', 'run'), ('dataset', 'generate'), ('dataset', 'check')) \
-                and not getattr(args, 'dry_run', False):
+        if action in (('adjust', 'apply'), ('adjust', 'auto'),
+                      ('dataset', 'generate'), ('dataset', 'check')):
             session = _session(args).resolve()
             profile = _profile(args)
             version = detect_code_version()

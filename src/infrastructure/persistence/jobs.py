@@ -9,9 +9,10 @@ from pathlib import Path
 from threading import Event
 from typing import Any, Iterator
 
-from application.jobs.job import CANCELLED, FAILED, QUEUED, RUNNING, SUCCEEDED, TERMINAL, Job, _epoch, _now
+from application.jobs.job import CANCELLED, FAILED, QUEUED, RUNNING, SUCCEEDED, Job, _epoch, _now
 from infrastructure.persistence.atomic_io import atomic_write_json, atomic_write_text, file_lock, read_json
 from infrastructure.runtime_paths import job_log_dir, job_state_dir
+from domain.paths import path_component
 
 
 logger = logging.getLogger(__name__)
@@ -49,12 +50,10 @@ class JobStore:
     """Persist status, cancellation markers, and output for background jobs."""
 
     def __init__(self, root: str | Path, *, code_version: str = '',
-                 heartbeat_stale_s: float = 120.0, logs_dir: Path | None = None,
-                 legacy_root: Path | None = None):
+                 heartbeat_stale_s: float = 120.0, logs_dir: Path | None = None):
         self.root = Path(root)
         self.jobs_dir = self.root / 'jobs'
         self.logs_dir = Path(logs_dir) if logs_dir is not None else self.root / 'logs'
-        self.legacy_root = legacy_root
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.code_version = code_version
@@ -63,31 +62,38 @@ class JobStore:
     @classmethod
     def for_data_root(cls, data_root: Path | None, namespace: str = 'pipeline',
                       *, code_version: str = '') -> 'JobStore':
-        legacy = data_root / '_web_logs' if data_root is not None else None
-        if legacy is not None and namespace == 'alignment':
-            legacy = legacy / 'alignment'
         return cls(job_state_dir(data_root, namespace),
-                   logs_dir=job_log_dir(data_root, namespace), legacy_root=legacy,
+                   logs_dir=job_log_dir(data_root, namespace),
                    code_version=code_version)
 
     # -- paths ------------------------------------------------------------
     def lock(self, name: str):
-        return file_lock(self.jobs_dir / name)
+        return file_lock(self.jobs_dir / path_component(name))
+
+    @staticmethod
+    def _valid_job_id(job_id: str) -> bool:
+        return isinstance(job_id, str) and re.fullmatch(r'[a-f0-9]{12}', job_id) is not None
+
+    @classmethod
+    def _job_filename(cls, job_id: str, suffix: str) -> str:
+        if not cls._valid_job_id(job_id):
+            raise ValueError(f'invalid job ID: {job_id!r}')
+        return f'{job_id}{suffix}'
 
     def job_path(self, job_id: str) -> Path:
-        return self.jobs_dir / f'{job_id}.json'
+        return self.jobs_dir / self._job_filename(job_id, '.json')
 
     def cancel_path(self, job_id: str) -> Path:
-        return self.jobs_dir / f'{job_id}.cancel'
+        return self.jobs_dir / self._job_filename(job_id, '.cancel')
 
     def log_file(self, job_id: str) -> Path:
-        return self.logs_dir / f'{job_id}.log'
+        return self.logs_dir / self._job_filename(job_id, '.log')
 
     # -- lifecycle --------------------------------------------------------
     def create(self, kind: str, *, session: str | None = None,
                params: dict[str, Any] | None = None,
                idempotency_key: str | None = None,
-               config_hash: str = '') -> tuple[Job, bool]:
+               config_hash: str = '', reuse_succeeded: bool = True) -> tuple[Job, bool]:
         """Create a job, or return the matching live/succeeded one.
 
         ``idempotency_key`` deduplicates double clicks: a queued/running job or
@@ -96,7 +102,7 @@ class JobStore:
         """
         with file_lock(self.jobs_dir / 'index'):
             if idempotency_key:
-                existing = self.find_by_key(idempotency_key)
+                existing = self.find_by_key(idempotency_key, reuse_succeeded=reuse_succeeded)
                 if existing is not None:
                     return existing, False
             job = Job(kind=kind, session=session, params=dict(params or {}),
@@ -108,29 +114,21 @@ class JobStore:
             return job, True
 
     def save(self, job: Job) -> Job:
-        atomic_write_json(self.job_path(job.id), job.to_dict())
+        snapshot = job.to_dict()
+        snapshot.pop('cancel_requested')
+        atomic_write_json(self.job_path(job.id), snapshot)
         return job
 
     def get(self, job_id: str) -> Job | None:
-        if not re.fullmatch(r'[a-f0-9]{12}', job_id):
+        if not self._valid_job_id(job_id):
             return None
         data = _read_job_json(self.job_path(job_id))
         if data:
             job = Job.from_dict(data)
+            if job.id != job_id:
+                return None
             job.cancel_requested = self.is_cancelled(job_id)
             return job
-        if self.legacy_root is not None:
-            return self._legacy_job(self.legacy_root / 'jobs' / f'{job_id}.json')
-        return None
-
-    @staticmethod
-    def _legacy_job(path: Path) -> Job | None:
-        try:
-            data = _read_job_json(path)
-            if data and data.get('status') in TERMINAL:
-                return Job.from_dict(data)
-        except (OSError, TypeError, ValueError):
-            pass
         return None
 
     def list_jobs(self, *, status: str | None = None,
@@ -149,39 +147,29 @@ class JobStore:
         return jobs
 
     def _iter_jobs(self) -> Iterator[Job]:
-        paths = {path.name: path for path in self.jobs_dir.glob('*.json')}
-        if self.legacy_root is not None:
-            try:
-                for path in (self.legacy_root / 'jobs').glob('*.json'):
-                    paths.setdefault(path.name, path)
-            except OSError:
-                pass
         dated = []
-        for path in paths.values():
+        for path in self.jobs_dir.glob('*.json'):
             try:
                 dated.append((path.stat().st_mtime, path))
             except OSError:
                 continue
         for _, path in sorted(dated, reverse=True):
-            if path.parent != self.jobs_dir:
-                job = self._legacy_job(path)
-                if job is not None:
-                    yield job
-                continue
             try:
                 data = _read_job_json(path)
                 if not data:
                     continue
                 job = Job.from_dict(data)
+                if job.id != path.stem or not self._valid_job_id(job.id):
+                    continue
+                job.cancel_requested = self.is_cancelled(job.id)
             except (OSError, TypeError, ValueError):
                 # One unreadable/corrupt history entry must not hide all jobs.
                 continue
             yield job
 
-    def find_by_key(self, key: str) -> Job | None:
+    def find_by_key(self, key: str, *, reuse_succeeded: bool = True) -> Job | None:
         for job in self._iter_jobs():
-            if job.idempotency_key == key and job.status in (
-                    QUEUED, RUNNING, SUCCEEDED):
+            if job.idempotency_key == key and (job.active or (reuse_succeeded and job.status == SUCCEEDED)):
                 return job
         return None
 
@@ -190,12 +178,14 @@ class JobStore:
             latest = self.get(job.id)
             if latest is None or latest.status != QUEUED:
                 return latest or job
-            job.status = RUNNING
-            job.started_at = _now()
-            job.heartbeat_epoch = _epoch()
-            job.pid = os.getpid()
-            self.save(job)
-        return job
+            if latest.cancel_requested:
+                return self.cancel(latest)
+            latest.status = RUNNING
+            latest.started_at = _now()
+            latest.heartbeat_epoch = _epoch()
+            latest.pid = os.getpid()
+            self.save(latest)
+        return latest
 
     def heartbeat(self, job: Job) -> Job:
         job.heartbeat_epoch = _epoch()
@@ -252,10 +242,7 @@ class JobStore:
             fh.flush()
 
     def read_log(self, job_id: str, *, tail_lines: int = LOG_TAIL_LINES) -> str:
-        path = self.log_file(job_id)
-        if self.legacy_root is not None and not path.exists() and self.get(job_id):
-            path = self.legacy_root / 'logs' / f'{job_id}.log'
-        return read_log_tail(path, tail_lines=tail_lines)
+        return read_log_tail(self.log_file(job_id), tail_lines=tail_lines)
 
     # -- recovery ---------------------------------------------------------
     def recover(self, *, now: float | None = None, lock_timeout_s: float = 10.0,

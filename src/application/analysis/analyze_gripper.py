@@ -24,7 +24,6 @@ Usage:
 from __future__ import annotations
 
 
-import numpy as np
 import pandas as pd
 
 
@@ -44,13 +43,7 @@ def _stats(s: pd.Series) -> dict | None:
         'max': float(s.max()),
         'mean': float(s.mean()),
         'std': float(s.std()) if len(s) > 1 else None,
-        'p1': float(s.quantile(0.01)),
-        'p5': float(s.quantile(0.05)),
-        'p25': float(s.quantile(0.25)),
-        'p50': float(s.quantile(0.50)),
-        'p75': float(s.quantile(0.75)),
-        'p95': float(s.quantile(0.95)),
-        'p99': float(s.quantile(0.99)),
+        **{f'p{p:g}': float(s.quantile(p / 100)) for p in PERCENTILES},
     }
 
 
@@ -81,11 +74,12 @@ def aggregate(sessions: dict[str, dict]) -> dict:
         for arm_key, entry in arms.items():
             ga = entry.get('gripper_angle')
             if ga is not None:
-                merged[arm_key].append({'session': sname, **ga})
+                merged.setdefault(arm_key, []).append({'session': sname, **ga})
     agg: dict[str, dict] = {}
     for arm_key, rows in merged.items():
         if not rows:
-            agg[arm_key] = {'sessions_with_data': 0, 'n_total': 0}
+            agg[arm_key] = {'sessions_with_data': 0, 'n_total': 0,
+                            'global_min': None, 'global_max': None, 'sessions': []}
             continue
         df = pd.DataFrame(rows)
         agg[arm_key] = {
@@ -111,6 +105,14 @@ def direction_conclusion(sessions: dict[str, dict]) -> dict:
             if ga and (ga['max'] - ga['min']) > 2.0:
                 moving_ranges.append((sname, arm_key, ga['min'], ga['max']))
     all_zero = all(s[2]['nonzero_frac'] == 0 for s in signals) if signals else None
+    if not signals:
+        conclusion = 'no gripper_signal samples were recorded'
+    elif all_zero:
+        conclusion = 'direction undetermined offline: gripper_signal is zero in every session'
+    elif all(s[2]['min'] == s[2]['max'] for s in signals):
+        conclusion = 'direction undetermined offline: no within-session gripper_signal variation'
+    else:
+        conclusion = 'gripper_signal varies; compare with annotated motion for direction'
     return {
         'signal_present': bool(signals),
         'signal_all_zero': all_zero,
@@ -118,14 +120,5 @@ def direction_conclusion(sessions: dict[str, dict]) -> dict:
             {'session': s, 'arm': a, 'min': lo, 'max': hi}
             for s, a, lo, hi in moving_ranges
         ],
-        'conclusion': (
-            'direction undetermined offline: gripper_signal is constant (0) in every session '
-            'and no session contains a commanded open/close with known ground truth; '
-            'provisional convention is larger angle = more open (dVRK-style), final sign '
-            'must be confirmed by a live open/close test (see AGENT_HANDOFF T5/T6)'
-            if all_zero
-            else 'gripper_signal carries variation; inspect it for direction'
-            if signals
-            else 'no gripper_signal samples were recorded'
-        ),
+        'conclusion': conclusion,
     }

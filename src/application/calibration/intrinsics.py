@@ -10,9 +10,13 @@ def collect_intrinsics(session: Path, streams: dict[str, StreamSpec], ids: list[
                        estimate: Callable[[Path, tuple[int, int], float], dict],
                        save_camera: Callable[[str, dict], None]) -> dict[str, dict]:
     results = {}
-    for stream_id in ids:
+    for stream_id in dict.fromkeys(ids):
         stream = streams[stream_id]
-        result = estimate(session / stream.path, board_size, square_mm)
-        save_camera(stream_id, result)
+        try:
+            result = estimate(session / stream.path, board_size, square_mm)
+            if 'error' not in result:
+                save_camera(stream_id, result)
+        except (OSError, ValueError) as exc:
+            result = {'error': str(exc)}
         results[stream_id] = result
     return results

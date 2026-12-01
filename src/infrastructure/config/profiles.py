@@ -174,11 +174,10 @@ def validate_profile(data: dict[str, Any], *, strict: bool = True) -> list[str]:
     if not isinstance(data, dict):
         return [f'profile must be a mapping, got {type(data).__name__}']
 
-    if strict:
-        unknown = {path for path in _leaf_keys(data) - _DEFAULT_LEAVES
-                   if path[:2] != ('dataset', 'image_sizes')}
-        for name in sorted('.'.join(map(str, path)) for path in unknown):
-            problems.append(f'unknown config field: {name}')
+    unknown = {path for path in _leaf_keys(data) - _DEFAULT_LEAVES
+               if path[:2] != ('dataset', 'image_sizes')}
+    for name in sorted('.'.join(map(str, path)) for path in unknown):
+        problems.append(f'unknown config field: {name}')
 
     if data.get('schema_version') != SCHEMA_VERSION:
         problems.append(
@@ -253,11 +252,17 @@ def validate_profile(data: dict[str, Any], *, strict: bool = True) -> list[str]:
             for size in image_sizes.values())):
         problems.append('dataset.image_sizes must map streams to [height, width]')
 
-    for path in (('alignment', 'reference_stream'),
-                 ('alignment', 'anchor_stream')):
+    for path in (('alignment', 'reference_stream'), ('alignment', 'anchor_stream'),
+                 ('dataset', 'video_codec'), ('dataset', 'format_version')):
         value = _dig(data, path)
         if not isinstance(value, str) or not value.strip():
             problems.append(f'{".".join(path)} must be a non-empty string')
+    if not isinstance(_dig(data, ('dataset', 'vocabulary_path')), str):
+        problems.append('dataset.vocabulary_path must be a string')
+    dark = _dig(data, ('cleaning', 'image_quality', 'black_mean_max'))
+    light = _dig(data, ('cleaning', 'image_quality', 'overexposed_mean_min'))
+    if type(dark) in (int, float) and type(light) in (int, float) and dark >= light:
+        problems.append('cleaning.image_quality requires black_mean_max < overexposed_mean_min')
 
     if _dig(data, ('dataset', 'episode_granularity')) == 'subtask' \
             and not _dig(data, ('dataset', 'instruction_level')):
@@ -303,11 +308,11 @@ class EffectiveProfile:
                 'hash': self.hash, 'problems': list(self.problems)}
 
     def write_snapshot(self, path: str | Path) -> Path:
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2),
-                     encoding='utf-8')
-        return p
+        if self.problems:
+            raise ConfigError('cannot write an invalid profile: ' + ', '.join(self.problems))
+        from infrastructure.persistence.atomic_io import atomic_write_json
+
+        return atomic_write_json(path, self.to_dict())
 
 
 def profile_hash(data: dict[str, Any]) -> str:

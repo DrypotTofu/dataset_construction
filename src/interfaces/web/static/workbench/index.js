@@ -137,7 +137,6 @@
     updateNavigation,
     row: () => state.row,
     save: saveAnnotations,
-    loadLegacy,
     changeVocabulary,
   };
   const cleanerApi = { ...editorApi, save: saveCleaning };
@@ -212,9 +211,8 @@
     );
   }
 
-  async function loadEditor(current, legacy = false, vocabularyId = null) {
+  async function loadEditor(current, vocabularyId = null) {
     const query = new URLSearchParams();
-    if (legacy) query.set('migrate_legacy', 'true');
     if (vocabularyId) query.set('vocabulary', vocabularyId);
     const suffix = query.size ? '?' + query : '';
     const [data, catalog] = await Promise.all([
@@ -224,12 +222,6 @@
     if (!alive(current)) return;
     current.vocabularies = catalog;
     current.editor = new app.FragmentEditor({ ...data, catalog }, editorApi);
-    if (legacy) {
-      for (const segment of current.editor.document.segments)
-        segment.segment_id ||= crypto.randomUUID();
-      current.editor.migrate = true;
-      message(data.migration?.warnings?.join(' · ') || '已载入迁移预览，请检查固定指令后保存');
-    }
     current.annotationsReady =
       data.annotations_ready &&
       data.cleaning.key === current.cleaning?.key &&
@@ -247,20 +239,13 @@
       return;
     }
     try {
-      await loadEditor(current, false, vocabularyId);
+      await loadEditor(current, vocabularyId);
       if (!alive(current)) return;
       message('已切换词表；已有锁定标注需要选择新 Task，并显式启用词表迁移后保存');
       render();
     } catch (error) {
       if (alive(current)) message(error.message);
     }
-  }
-
-  async function loadLegacy() {
-    const current = model;
-    if (current.editor.dirty && !confirm('放弃当前编辑并检查旧标注迁移？')) return;
-    await loadEditor(current, true, current.editor.vocabulary.vocabulary_id);
-    if (alive(current)) render();
   }
 
   async function loadReports(current) {

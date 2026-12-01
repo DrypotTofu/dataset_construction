@@ -25,8 +25,6 @@ from __future__ import annotations
 
 import logging
 import re
-import signal
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -36,6 +34,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from typing import Any, Callable
 
+from domain.paths import path_component
 from application.acquisition.base_source import DataSample, DataSource
 from domain.acquisition_time import ClockConfig, TimestampSource, UnifiedTimestamp, ns_to_beijing_iso8601
 
@@ -65,7 +64,7 @@ class AcquisitionSession:
         self.session_name = config.session_name or self._default_session_name()
         if not re.fullmatch(r'[\w.-]+', self.session_name) or self.session_name in ('.', '..') or self.session_name.endswith('.'):
             raise ValueError(f'Invalid session name: {self.session_name!r}')
-        self.session_dir = Path(config.base_dir).resolve() / self.session_name
+        self.session_dir = Path(config.base_dir).resolve() / path_component(self.session_name)
         self.session_dir.mkdir(parents=True, exist_ok=False)
 
         clock_cfg = ClockConfig(
@@ -79,6 +78,10 @@ class AcquisitionSession:
         self._writers: dict[str, Any] = {}
         self._writer_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._stop_requested = threading.Event()
+        self._main_sources_done = threading.Event()
+        self._main_sources_done.set()
+        self._main_sources_lock = threading.Lock()
         self._started_at_ns: int | None = None
         self._stopped_at_ns: int | None = None
         self._samples_written: dict[str, int] = {}
@@ -88,11 +91,6 @@ class AcquisitionSession:
         self._writer_failed = False
         self._shutdown_lock = threading.Lock()
         self._stop_failures: set[str] = set()
-
-        # Graceful shutdown on Ctrl-C.
-        signal.signal(signal.SIGINT, self._signal_handler)
-        if sys.platform == 'win32':
-            signal.signal(signal.SIGBREAK, self._signal_handler)
 
     @staticmethod
     def _default_session_name() -> str:
@@ -111,8 +109,11 @@ class AcquisitionSession:
 
     def register_source(self, source: DataSource) -> None:
         """Register a data source with the session."""
-        if source.name in self._sources:
-            raise ValueError(f'Duplicate source name: {source.name}')
+        name = path_component(source.name)
+        if not (self.session_dir / name).resolve().is_relative_to(self.session_dir.resolve()):
+            raise ValueError(f'source directory escapes the session: {name}')
+        if name in self._sources:
+            raise ValueError(f'Duplicate source name: {name}')
         source.clock = self.clock
         source.output_queue = self._shared_queue
         source.attach_session(self.session_dir)
@@ -130,16 +131,20 @@ class AcquisitionSession:
         """Public read-only view of registered sources (name -> source)."""
         return dict(self._sources)
 
-    def _signal_handler(self, signum, frame) -> None:
-        logger.info('Received signal %s, stopping session gracefully...', signum)
-        self.stop()
+    def request_stop(self) -> None:
+        """Signal the main-thread producers; shutdown drains the writer later."""
+        self._stop_requested.set()
+        for source in self.main_thread_sources:
+            source.request_stop()
 
     def start(self) -> None:
         """Start the configured sources and close the session if startup fails."""
+        if self._started_at_ns is not None or self._stopped_at_ns is not None:
+            raise RuntimeError('create a new session to start recording again')
         try:
             self._start()
-        except Exception as exc:
-            self.failure = str(exc)
+        except BaseException as exc:
+            self.failure = str(exc) or type(exc).__name__
             self.stop(timeout=30)
             raise
 
@@ -232,19 +237,30 @@ class AcquisitionSession:
             logger.info('No main-thread sources to run.')
             return
 
-        logger.info('Running %d main-thread source(s)...', len(self._main_thread_sources))
-        for source in self._main_thread_sources.values():
-            source.run_in_main_thread()
-
-        # If we exit the loop naturally (e.g. source finished), ensure the
-        # whole session stops cleanly.
-        self.stop()
+        with self._main_sources_lock:
+            if not self._main_sources_done.is_set():
+                raise RuntimeError('main-thread sources are already running')
+            self._main_sources_done.clear()
+        try:
+            logger.info('Running %d main-thread source(s)...', len(self._main_thread_sources))
+            for source in self._main_thread_sources.values():
+                source.run_in_main_thread()
+        except BaseException as exc:
+            self.failure = str(exc) or type(exc).__name__
+            raise
+        finally:
+            self._main_sources_done.set()
+            self.stop(timeout=30)
 
     def stop(self, timeout: float = 10.0) -> None:
         """Stop all sources and the writer, then flush metadata."""
+        self.request_stop()
         if not self._shutdown_lock.acquire(blocking=False):
             return
         try:
+            with self._main_sources_lock:
+                if not self._main_sources_done.wait(timeout):
+                    raise TimeoutError('main-thread sources did not stop; the writer is still active')
             if self._stopped_at_ns is None:
                 self._stop_and_flush(timeout)
         finally:
@@ -252,11 +268,6 @@ class AcquisitionSession:
 
     def _stop_and_flush(self, timeout: float) -> None:
         logger.info('Stopping session %s...', self.session_name)
-
-        # Main-thread sources observe the same stop event through their own
-        # acquisition loop (checked between frames). We do not join them here
-        # because they run in the main thread that is calling this method
-        # (typically via Ctrl-C); nothing else is required for them.
 
         # Stop background sources FIRST so all in-flight samples are enqueued
         # before the writer is told to exit. Setting _stop_event before this
@@ -313,7 +324,7 @@ class AcquisitionSession:
         finally:
             # Close writers from within the writer thread to avoid races with
             # the main thread calling stop().
-            for writer in dict.fromkeys(self._writers.values()):
+            for writer in {id(value): value for value in self._writers.values()}.values():
                 if hasattr(writer, 'close'):
                     try:
                         writer.close()
@@ -409,13 +420,13 @@ class AcquisitionSession:
         """Monitor capture until stopped or the requested duration expires."""
         deadline = time.monotonic() + duration if duration is not None else None
         try:
-            while not self._stop_event.is_set():
+            while not self._stop_requested.is_set():
                 if failed := self.failed_sources():
                     raise RuntimeError(f"Failed sources: {', '.join(failed)}")
                 remaining = deadline - time.monotonic() if deadline is not None else 0.1
                 if remaining <= 0:
                     break
-                self._stop_event.wait(min(0.1, remaining))
+                self._stop_requested.wait(min(0.1, remaining))
         except KeyboardInterrupt:
             pass
         finally:

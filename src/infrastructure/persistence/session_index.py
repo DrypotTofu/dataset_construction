@@ -1,13 +1,6 @@
-"""Session data access layer for the Web platform (T15 v0).
-
-Reads session layout / alignment tables / annotations from disk using the
-canonical datacollection layout helpers, with lightweight caching. All paths are
-resolved relative to the repo ``sessions/`` root and validated (no path
-traversal).
-"""
+"""Session data and versioned alignment access for the Web platform."""
 from __future__ import annotations
 
-import json
 import os
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -19,44 +12,27 @@ from threading import RLock
 import numpy as np
 import pandas as pd
 
-from infrastructure.persistence import session_layout as sl
-from infrastructure.persistence.session_reader import load_session_json
+from infrastructure.persistence.session_reader import camera_bindings, load_session_json
 from domain.alignment.columns import stream_column
 from infrastructure.persistence.alignment_revisions import RevisionStore
-from domain.constants import ARMS, CAMERA_ORDER, FILENAME_COLS
-from infrastructure.persistence.atomic_io import atomic_write_json
+from domain.paths import path_component
+from domain.constants import ARMS
 from infrastructure.config.web_settings import (
     DEFAULT_ROOT,
     WebSettings,
 )
-from infrastructure.persistence.session_detect import alignment_location, looks_like_session
+from infrastructure.persistence.session_detect import AUTO_GRID, looks_like_session, versioned_grid
 
 SESSIONS_ROOT = DEFAULT_ROOT
 _ALIGNMENT_CACHE_LIMIT = 4
 
-DEFAULT_ANNOTATIONS = {
-    'version': 1,
-    'reviewed_by': '',
-    'reviewed_at': '',
-    'status': 'pending',
-    'reject_reason': '',
-    'trim': None,
-    'segments': [],
-    'flags': [],
-    'notes': '',
-}
-
-
 def _safe_name(name: str) -> str:
     """Reject path separators / traversal in session names."""
-    base = os.path.basename(name)
-    if base != name or base in ('', '.', '..') or any(c in name for c in '/\\:'):
-        raise ValueError(f'invalid session name: {name!r}')
-    return base
+    return path_component(name)
 
 
 def _is_hidden(name: str) -> bool:
-    """Our own data-root-side dirs (_web_preview/_web_logs) and dot folders."""
+    """Exclude internal and hidden directories from session listings."""
     return name.startswith('_') or name.startswith('.')
 
 
@@ -84,22 +60,6 @@ class SessionNotFound(FileNotFoundError):
 
 class NoAlignment(FileNotFoundError):
     pass
-
-
-class SessionDataError(ValueError):
-    """A session or review file exists but cannot be read as expected."""
-
-
-def _read_json_object(path: Path, default: dict) -> dict:
-    try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-    except FileNotFoundError:
-        return default
-    except (OSError, ValueError) as exc:
-        raise SessionDataError(f'Could not read {path}: {exc}') from exc
-    if not isinstance(data, dict):
-        raise SessionDataError(f'Expected a JSON object in {path}')
-    return data
 
 
 @dataclass(frozen=True)
@@ -186,41 +146,35 @@ class SessionIndex:
             return out
         for d in sorted(self.root.iterdir()):
             if not d.is_dir() or _is_hidden(d.name):
-                continue        # skip _web_preview / _web_logs / .dot dirs
+                continue
             if not looks_like_session(d):
                 continue        # arbitrary folders are not sessions
             try:
                 info = self.session_info(d.name)
-            except (NoAlignment, OSError):
+            except (NoAlignment, OSError, ValueError, KeyError):
                 continue
             out.append(info)
         return out
 
     def session_info(self, name: str) -> dict:
         d = self.session_dir(name)
-        align_path = self.alignment_path(name)
+        align_path = versioned_grid(d)
         metadata = load_session_json(d)
-        capture = metadata.get('capture_streams') or []
-        cameras = [entry['stream_id'] for entry in capture] if capture else CAMERA_ORDER
-        annotation_error = None
-        try:
-            annotations = self.read_annotations(d.name)
-        except SessionDataError as exc:
-            annotations = dict(DEFAULT_ANNOTATIONS)
-            annotation_error = str(exc)
+        cameras = camera_bindings(metadata)
+        annotations = {'status': 'pending', 'reviewed_by': '', 'reviewed_at': '', 'trim': None}
         annotation_revision = 0
-        v2_path = d / 'annotations' / 'annotations.json'
-        if v2_path.is_file():
-            from infrastructure.persistence.annotations import AnnotationRepository
+        annotation_error = None
+        from infrastructure.persistence.annotations import AnnotationRepository
 
-            try:
-                document = AnnotationRepository(d).read()
-            except (OSError, ValueError, KeyError):
-                document = None
+        try:
+            document = AnnotationRepository(d).read()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            annotation_error = str(exc)
+        else:
             if document:
-                annotations = dict(DEFAULT_ANNOTATIONS, status=document.status,
-                                   reviewed_by=document.reviewed_by,
-                                   reviewed_at=document.reviewed_at)
+                annotations.update(status=document.status, reviewed_by=document.reviewed_by,
+                                   reviewed_at=document.reviewed_at,
+                                   trim=document.trim.to_dict() if document.trim else None)
                 annotation_revision = document.revision
         store = RevisionStore(d)
         revision = store.current_revision()
@@ -229,10 +183,10 @@ class SessionIndex:
 
         info = {
             'name': d.name,
-            'has_alignment': align_path.is_file(),
+            'has_alignment': align_path is not None,
             'n_rows': 0,
-            'cameras': {c: (d / c).is_dir() for c in cameras},
-            'sdk_capture': bool(capture),
+            'cameras': {c: link.is_relative_to(d) and link.is_dir()
+                        for c, link in ((c, (d / c).resolve()) for c in cameras)},
             'fps': (metadata.get('capture_processing') or {}).get('alignment_fps', 30),
             'annotations': annotations,
             'alignment_revision': revision,
@@ -242,7 +196,7 @@ class SessionIndex:
         }
         if annotation_error:
             info['annotation_error'] = annotation_error
-        if align_path.is_file():
+        if align_path is not None:
             # count rows instead of parsing: listing a root parses EVERY
             # alignment CSV with pandas otherwise (~0.3 s and a ~140 MB frame
             # per 94k-row session, kept alive by _align_cache)
@@ -250,29 +204,13 @@ class SessionIndex:
         return info
 
     # ------------------------------------------------------------- alignment
-    def alignment_path(self, name: str) -> Path:
-        d = self.session_dir(name)
-        return self._alignment_path(d, load_session_json(d).get('capture_streams'))
-
-    @staticmethod
-    def _alignment_path(d: Path, capture) -> Path:
-        # Unified legacy/versioned detection (see infrastructure.persistence.session_detect):
-        # the picker, the sidebar and the delete preview must agree.
-        location = alignment_location(d)
-        if location is not None:
-            return location
-        return sl.alignment_path(d)
-
     def camera_columns(self, name: str) -> dict[str, str]:
-        return self._camera_columns(load_session_json(self.session_dir(name)).get('capture_streams'))
+        return self._camera_columns(load_session_json(self.session_dir(name)))
 
     @staticmethod
-    def _camera_columns(capture) -> dict[str, str]:
-        if not capture:
-            return FILENAME_COLS
-        return {sid: stream_column(sid, 'filename')
-                for sid in (entry['stream_id'] for entry in capture)
-                if _safe_name(sid) == sid}
+    def _camera_columns(metadata: dict) -> dict[str, str]:
+        return {stream_id: stream_column(stream_id, 'filename')
+                for stream_id in camera_bindings(metadata)}
 
     def alignment(self, name: str) -> pd.DataFrame:
         """Alignment table for a session (cached; invalidated on mtime change)."""
@@ -304,10 +242,12 @@ class SessionIndex:
 
     def frame_grid(self, name: str, *, root: Path | None = None) -> FrameGrid:
         session = self.session_dir(name, root=root)
-        capture = load_session_json(session).get('capture_streams')
-        path = self._alignment_path(session, capture)
+        metadata = load_session_json(session)
+        path = versioned_grid(session)
+        if path is None:
+            raise NoAlignment(f'no alignment grid: {session / AUTO_GRID}')
         fingerprint, rows = self._read_alignment(session, path)
-        return FrameGrid(session, path, fingerprint, self._camera_columns(capture), rows)
+        return FrameGrid(session, path, fingerprint, self._camera_columns(metadata), rows)
 
     def frame_filename(self, name: str, cam: str, row: int) -> str:
         return self.frame_grid(name).filename(cam, row)
@@ -399,14 +339,9 @@ class SessionIndex:
                           arms: list[int]) -> dict:
         """Interpolate raw TwinCAT joints for alignments created without them.
 
-        Early alignment revisions omitted joint columns. Reading the original
-        robot tracks here keeps those sessions reviewable without rewriting or
-        rebuilding any user data. PLC Joint_Angles values are already expressed
-        in degrees; no radian conversion is applied.
+        Joint columns are optional in the grid. PLC Joint_Angles are in degrees.
         """
-        time_col = next((c for c in ('timeline_timestamp_ns', 'anchor_timestamp_ns_plc')
-                         if c in df.columns), None)
-        if time_col is None or not arms:
+        if 'timeline_timestamp_ns' not in df.columns or not arms:
             return {}
         from infrastructure.persistence.session_reader import (
             SessionReadError,
@@ -421,7 +356,7 @@ class SessionIndex:
             max_gap_ms = (metadata.get('capture_processing') or {}).get(
                 'max_match_gap_ms', 18)
             max_gap_ns = int(float(max_gap_ms) * 1e6)
-            times = df[time_col].to_numpy(dtype=np.int64)
+            times = df['timeline_timestamp_ns'].to_numpy(dtype=np.int64)
         except (OSError, ValueError, KeyError, TypeError,
                 SessionReadError, AlignmentError):
             return {}
@@ -453,8 +388,6 @@ class SessionIndex:
                points: int = 2000) -> dict:
         """Compact per-arm joint-angle curves on the alignment time grid.
 
-        ``dpos`` and ``gripper`` remain in the payload for API compatibility,
-        but the current frontend renders only ``joints`` in source degrees.
         Missing values are null so the plot leaves gaps instead of inventing
         zero-angle motion. Downsampling keeps every series within ``points``.
         """
@@ -470,26 +403,12 @@ class SessionIndex:
             'n_rows': n,
             'stride': stride,
             'rows': rows.tolist(),
-            'dpos': {},
-            'gripper': {},
             'joints': {},
             'joint_units': 'deg',
         }
         missing_joint_arms = []
         for a in ARMS:
             arm = f'arm{a}'
-            col = f'{arm}_scope_position_x'
-            if col in df.columns:
-                dx = df[f'{arm}_scope_position_x'].to_numpy(dtype=float)
-                dy = df[f'{arm}_scope_position_y'].to_numpy(dtype=float)
-                dz = df[f'{arm}_scope_position_z'].to_numpy(dtype=float)
-                d = np.zeros(n)
-                d[1:] = np.sqrt((dx[1:] - dx[:-1]) ** 2
-                                + (dy[1:] - dy[:-1]) ** 2
-                                + (dz[1:] - dz[:-1]) ** 2)
-                d = np.nan_to_num(d, nan=0.0, posinf=0.0, neginf=0.0)
-                payload['dpos'][arm] = np.round(d[rows], 4).tolist()
-
             prefix = f'{arm}_joint_'
             columns = [c for c in df.columns if c.startswith(prefix)
                        and c[len(prefix):].isdigit()]
@@ -511,52 +430,4 @@ class SessionIndex:
                 for joint, values in series.items()
             }
 
-        col = 'arm1_gripper_angle'
-        if col in df.columns:
-            g = np.nan_to_num(df[col].to_numpy(dtype=float),
-                              nan=0.0, posinf=0.0, neginf=0.0)
-            payload['gripper']['arm1'] = np.round(g[rows], 3).tolist()
         return payload
-
-    # --------------------------------------------------------- annotations
-    def read_annotations(self, name: str) -> dict:
-        p = sl.annotations_path(self.session_dir(name))
-        return _read_json_object(p, dict(DEFAULT_ANNOTATIONS))
-
-    def write_annotations(self, name: str, ann: dict) -> None:
-        d = self.session_dir(name)
-        atomic_write_json(sl.annotations_path(d), ann)
-
-    # ------------------------------------------------- review manifest
-    def manifest_path(self) -> Path:
-        """sessions/review_manifest.json — batch queue (PyQt5 parity)."""
-        return self.root / 'review_manifest.json'
-
-    def read_manifest(self) -> dict:
-        p = self.manifest_path()
-        manifest = _read_json_object(p, {})
-        if any(not isinstance(entry, dict) for entry in manifest.values()):
-            raise SessionDataError(f'Expected review entries to be objects in {p}')
-        return manifest
-
-    def update_manifest(self, name: str, status: str, reviewed_at: str) -> None:
-        """Mirror the PyQt5 review tool's _update_manifest (same key order)."""
-        manifest = self.read_manifest()
-        manifest[name] = {'status': status, 'reviewed_at': reviewed_at,
-                          'has_annotations': True}
-        atomic_write_json(self.manifest_path(), manifest)
-
-    def review_queue(self) -> dict:
-        """Pending sessions (manifest status not approved/rejected), PyQt5 parity.
-
-        PyQt5's batch mode (collect_sessions) only queues sessions WITH an
-        alignment CSV — sessions without one cannot be reviewed and are
-        excluded from the queue.
-        """
-        manifest = self.read_manifest()
-        sessions = [s for s in self.list_sessions() if s.get('has_alignment')]
-        pending = [s['name'] for s in sessions
-                   if manifest.get(s['name'], {}).get('status')
-                   not in ('approved', 'rejected')]
-        return {'pending': pending, 'n_pending': len(pending),
-                'n_total': len(sessions)}

@@ -8,14 +8,12 @@ artifacts are marked stale instead of being silently mixed.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from infrastructure.persistence.atomic_io import atomic_write_json, read_json
 from infrastructure.persistence.input_snapshot import input_snapshot
 
-STALE_FILENAME = 'stale.json'
 
 
 @dataclass
@@ -86,23 +84,6 @@ class LineageRecord:
                             for p in data.get('parents', ())])
 
 
-def is_stale(record: ArtifactRecord, *, alignment_revision: int,
-             annotation_revision: int, config_hash: str = '') -> tuple[bool, list[str]]:
-    """Return ``(stale, reasons)`` for an artifact vs current inputs."""
-    reasons: list[str] = []
-    if record.alignment_revision != alignment_revision:
-        reasons.append(
-            f'alignment revision {record.alignment_revision} != current '
-            f'{alignment_revision}')
-    if record.annotation_revision != annotation_revision:
-        reasons.append(
-            f'annotation revision {record.annotation_revision} != current '
-            f'{annotation_revision}')
-    if config_hash and record.config_hash != config_hash:
-        reasons.append('config hash changed')
-    return bool(reasons), reasons
-
-
 def write_lineage(path: str | Path, record: ArtifactRecord,
                   parents: list[ArtifactRecord] | None = None) -> Path:
     return atomic_write_json(path, LineageRecord(
@@ -115,25 +96,11 @@ def read_lineage(path: str | Path) -> LineageRecord | None:
     return LineageRecord.from_dict(data) if data else None
 
 
-def mark_stale(session_dir: str | Path, *, reason: str,
-               artifacts: list[str], alignment_revision: int = 0) -> Path:
-    """Write ``<session>/stale.json`` listing derived outputs to rebuild."""
-    p = Path(session_dir) / STALE_FILENAME
-    payload = {
-        'marked_at': datetime.now().astimezone().isoformat(timespec='seconds'),
-        'reason': reason,
-        'alignment_revision': alignment_revision,
-        'artifacts': artifacts,
-    }
-    atomic_write_json(p, payload)
-    return p
-
-
 def read_stale(session_dir: str | Path) -> dict[str, Any] | None:
     root = Path(session_dir)
     pointer = read_json(root / 'alignment' / 'current.json') or {}
-    data = pointer.get('stale') if 'stale' in pointer else read_json(root / STALE_FILENAME)
-    marked = set((data or {}).get('artifacts', ()))
+    data = pointer.get('stale') or {}
+    marked = set(data.get('artifacts', ()))
     current = input_snapshot(root)
     pending = []
     for name in sorted(marked | {'episodes', 'dataset_export'}):
@@ -146,7 +113,7 @@ def read_stale(session_dir: str | Path) -> dict[str, Any] | None:
                 if (lineage.artifact.alignment_revision != current['alignment_revision']
                         or lineage.artifact.extra.get('inputs') != current):
                     pending.append(name)
-            elif (data and 'stale' not in pointer) or artifact.exists():
+            elif artifact.exists():
                 pending.append(name)
             continue
         lineage = read_lineage(root / name / 'lineage.json')
@@ -157,13 +124,5 @@ def read_stale(session_dir: str | Path) -> dict[str, Any] | None:
             pending.append(name)
     if not pending:
         return None
-    return {'reason': 'derived artifact inputs changed', **(data or {}),
-            'alignment_revision': current['alignment_revision'] if pointer else
-            (data or {}).get('alignment_revision', 0), 'artifacts': pending}
-
-
-def clear_stale(session_dir: str | Path) -> None:
-    try:
-        (Path(session_dir) / STALE_FILENAME).unlink()
-    except OSError:
-        pass
+    return {'reason': 'derived artifact inputs changed', **data,
+            'alignment_revision': current['alignment_revision'], 'artifacts': pending}

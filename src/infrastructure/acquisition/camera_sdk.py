@@ -9,19 +9,25 @@ MVS_ACCESS = Lock()
 
 
 def sdk_frame(source: dict):
-    if source['type'] == 'hws_camera_process':
+    kind = source.get('type')
+    if kind == 'hws_camera_process':
         from infrastructure.acquisition.hws.hws_capture import grab_frame
-        selector = source['device_name']
+        selector = source.get('device_name')
+        if not isinstance(selector, str) or not selector.strip():
+            raise ValueError(f"{source.get('stream_id') or 'HWS'}: device_name is required")
         with HWS_ACCESS:
             frame = grab_frame(selector, source.get('width') or 1280, source.get('height') or 720,
                                source.get('fps') or 60, dll_path=source.get('sdk_dll'))
         if frame is None:
             raise RuntimeError(f'HWS {selector} 取不到帧，请检查信号和设备占用状态')
         return frame
-    if source['type'] == 'mvs_camera_process':
+    if kind == 'mvs_camera_process':
         from infrastructure.acquisition.mvs.mvs_capture import grab_frame
+        address = source.get('ip_address')
+        if not isinstance(address, str) or not address.strip():
+            raise ValueError(f"{source.get('stream_id') or 'MVS'}: ip_address is required")
         with MVS_ACCESS:
-            return grab_frame(source['ip_address'], source.get('sdk_path'),
+            return grab_frame(address, source.get('sdk_path'),
                               source.get('timestamp_policy', 'exposure_end'),
                               source.get('packet_delay_ticks'),
                               width=source.get('width'), height=source.get('height'),
@@ -35,11 +41,10 @@ def sdk_frame(source: dict):
 def scan_cameras() -> dict:
     """Enumerate the devices exposed by the two vendor SDKs."""
     t0 = time.perf_counter()
-    from infrastructure.acquisition.hws.hws_capture import HwsCapture
-    from infrastructure.acquisition.mvs.mvs_capture import list_devices
-
     entries, errors = [], {}
     try:
+        from infrastructure.acquisition.hws.hws_capture import HwsCapture
+
         with HWS_ACCESS:
             capture = HwsCapture()
             try:
@@ -47,13 +52,15 @@ def scan_cameras() -> dict:
                                for device in capture.devices())
             finally:
                 capture.close()
-    except (RuntimeError, OSError, AttributeError) as exc:
+    except (ImportError, RuntimeError, OSError, AttributeError) as exc:
         errors['HWS'] = str(exc)
     try:
+        from infrastructure.acquisition.mvs.mvs_capture import list_devices
+
         with MVS_ACCESS:
             entries.extend(dict(device, backend='mvs_sdk', selector=device['ip_address'])
                            for device in list_devices())
-    except (RuntimeError, OSError, AttributeError) as exc:
+    except (ImportError, RuntimeError, OSError, AttributeError) as exc:
         errors['MVS'] = str(exc)
     return {'backend': 'sdk', 'entries': entries, 'errors': errors,
             'found': [entry['selector'] for entry in entries],

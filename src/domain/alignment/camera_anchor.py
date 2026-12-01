@@ -200,6 +200,16 @@ def align_tracks(
     """Map timestamps into the reference clock and match the selected streams."""
     offsets = {key: int(value) for key, value in (offsets_ns or {}).items()}
     camera_ids = [anchor_id, *other_ids]
+    for stream_id in camera_ids:
+        track = camera_tracks.get(stream_id)
+        if track is None or not len(track.source_timestamps_ns):
+            raise AlignmentError(f'camera track is missing or empty: {stream_id}')
+    for arm, track in tracks.items():
+        if not len(track.timestamps_ns):
+            raise AlignmentError(f'robot track is empty: arm {arm}')
+    prefixes = [stream_column_key(stream_id) for stream_id in camera_ids]
+    if len(set(prefixes)) != len(prefixes):
+        raise AlignmentError('camera stream IDs map to duplicate alignment column names')
 
     def auto_timestamps(track: CameraTrack) -> np.ndarray:
         if track.clock_domain == 'host_pc':

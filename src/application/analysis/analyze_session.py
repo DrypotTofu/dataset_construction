@@ -22,7 +22,7 @@ def analyze_twincat(robot_df: pd.DataFrame, out_dir: Path, make_plots: bool = Tr
     print('\n=== TwinCAT 采样分析 ===')
     results = {}
 
-    ts = robot_df['timestamp_ns'].values.astype(np.float64)
+    ts = robot_df['timestamp_ns'].to_numpy(dtype=np.int64)
     dt_ms = np.diff(ts) / 1e6
     duration_s = float((ts[-1] - ts[0]) / 1e9) if ts.size else 0.0
     samples = len(robot_df)
@@ -31,7 +31,7 @@ def analyze_twincat(robot_df: pd.DataFrame, out_dir: Path, make_plots: bool = Tr
                 'dt_mean_ms': None, 'dt_std_ms': None}
 
     # Effective frequency
-    freq_hz = samples / duration_s if duration_s > 0 else 0
+    freq_hz = (samples - 1) / duration_s if duration_s > 0 else 0
     print(f'  样本数: {samples}')
     print(f'  持续时间: {duration_s:.3f} s')
     print(f'  实际平均频率: {freq_hz:.1f} Hz')
@@ -96,8 +96,8 @@ def analyze_twincat(robot_df: pd.DataFrame, out_dir: Path, make_plots: bool = Tr
     # timestamp_ns_plc is dual-mode-only and would silently skip this
     # branch for pc_arrival sessions (CODE_REVIEW_20260830 2.3).
     if samples >= 2 and 'timestamp_ns_pc' in robot_df.columns:
-        pc = robot_df['timestamp_ns_pc'].values.astype(np.float64)
-        plc = robot_df['timestamp_ns'].values.astype(np.float64)
+        pc = robot_df['timestamp_ns_pc'].to_numpy(dtype=np.int64)
+        plc = robot_df['timestamp_ns'].to_numpy(dtype=np.int64)
         clock_fit = fit_linear_timestamps(pc, plc)
         k = clock_fit.slope
         b = clock_fit.intercept
@@ -148,7 +148,12 @@ def analyze_cameras(
             axes = [axes]
 
     for idx, (arm, df) in enumerate(cameras.items()):
-        ts = df.get('device_timestamp_ns', df['timestamp_ns']).to_numpy(dtype=np.int64)
+        column = 'device_timestamp_ns' if 'device_timestamp_ns' in df else 'timestamp_ns'
+        if df.empty or column not in df:
+            results[arm] = {'frames': 0, 'error': 'no usable camera timestamps'}
+            intervals[arm] = np.array([], dtype=float)
+            continue
+        ts = df[column].to_numpy(dtype=np.int64)
         dt_ms = np.diff(ts) / 1e6
         duration_s = (ts[-1] - ts[0]) / 1e9
         fps = (len(df) - 1) / duration_s if duration_s > 0 else 0

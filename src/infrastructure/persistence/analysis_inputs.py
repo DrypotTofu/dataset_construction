@@ -5,7 +5,7 @@ import pandas as pd
 
 from infrastructure.persistence.alignment_inputs import load_camera_track
 from infrastructure.persistence.session_layout import (
-    find_per_arm_robot_pose_csvs, legacy_robot_pose_path, resolve_robot_pose_csv,
+    find_per_arm_robot_pose_csvs, resolve_robot_pose_csv,
 )
 from infrastructure.persistence.session_reader import build_session_manifest, load_session_json
 
@@ -15,7 +15,9 @@ def load_session_data(session_dir: Path) -> tuple[dict, pd.DataFrame | None, dic
     session_info = load_session_json(session_dir)
     manifest = build_session_manifest(session_dir)
     robot_path = resolve_robot_pose_csv(session_dir, arm_id=1)
-    robot_df = pd.read_csv(robot_path) if robot_path is not None else None
+    robot_df = _read_pose(robot_path) if robot_path is not None else None
+    if robot_df is not None and 'arm' in robot_df:
+        robot_df = robot_df[pd.to_numeric(robot_df['arm'], errors='coerce') == 1]
 
     cameras = {}
     for stream in manifest.image_streams:
@@ -28,21 +30,20 @@ def load_session_data(session_dir: Path) -> tuple[dict, pd.DataFrame | None, dic
     return session_info, robot_df, cameras
 
 
+def _read_pose(path: Path) -> pd.DataFrame:
+    try:
+        return pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
+
+
 def load_gripper_arms(session_dir: Path) -> dict[int, pd.DataFrame]:
     arms = find_per_arm_robot_pose_csvs(session_dir)
-    if not arms:
-        legacy = legacy_robot_pose_path(session_dir)
-        if legacy is not None:
-            df = pd.read_csv(legacy)
-            if 'arm' in df.columns:
-                arms = {int(arm_id): legacy for arm_id in sorted(df['arm'].unique())}
-            else:
-                arms = {1: legacy}
     frames = {}
-    for arm_id in sorted(arms):
-        path = arms[arm_id]
-        df = pd.read_csv(path)
-        if 'arm' in df.columns:
-            df = df[df['arm'] == arm_id]
-        frames[arm_id] = df
+    for arm_id, path in sorted(arms.items()):
+        rows = _read_pose(path)
+        if 'arm' in rows:
+            rows = rows[pd.to_numeric(rows['arm'], errors='coerce') == arm_id]
+        if not rows.empty:
+            frames[arm_id] = rows
     return frames

@@ -16,7 +16,9 @@
 | Web 预览缓存 | `data/cache/web_preview/` |
 | Agent 临时文件 | `var/` |
 
-任务和缓存按数据根目录隔离。浏览旧会话时仍能读取该数据根下已完成的历史任务记录。旧会话中的对齐结果、标注、Episode 输出和原始文件继续按既有结构访问。Web 预览缓存按需生成。
+任务和缓存按数据根目录隔离，Web 预览缓存按需生成。平台从当前状态目录读取后台任务，从会话的 `alignment/` 读取版本化网格，从 `annotations/annotations.json` 读取纳秒标注。
+
+固定三相机对齐表、会话根目录的行号标注、旧版合并机器人位姿 CSV 和 `_web_logs` 下的旧任务记录已退役。旧文件留在原位置，需要时可从归档读取。当前会话的相机角色由 `session.json` 的 `capture_streams` 声明，机器人位姿按臂存放在 `robot_pose/robot_pose_arm<N>/twincat_poses.csv`。
 
 项目的 MVS worker 在 `log/mvs/` 下启动，并在 SDK 提供接口时为进程设置日志目录。海康 SDK 的 Windows 日志服务启用时会忽略进程设置，按照安装目录中 `Service/Log/Path.ini` 指定的位置写入。采集机需要分别检查项目 worker 日志和厂商服务日志。厂商服务配置由现场统一维护。
 

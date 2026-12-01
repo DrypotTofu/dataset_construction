@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -54,6 +55,8 @@ def main() -> int:
     parser.add_argument('--square-mm', type=float, default=22.5)
     parser.add_argument('--out-dir', type=Path, help='Calibration output directory')
     args = parser.parse_args()
+    if not math.isfinite(args.square_mm) or args.square_mm <= 0:
+        parser.error('--square-mm must be positive and finite')
 
     manifest = build_session_manifest(args.session)
     streams = {stream.stream_id: stream for stream in manifest.image_streams}
@@ -63,7 +66,11 @@ def main() -> int:
     board_size = parse_board(args.board)
     now = datetime.now(timezone.utc)
     output = args.out_dir or runtime_paths.data_dir('calibrations') / f'calib_{now:%Y%m%d_%H%M%S}'
-    output.mkdir(parents=True, exist_ok=False)
+    try:
+        output.mkdir(parents=True, exist_ok=False)
+    except OSError as exc:
+        parser.error(f'{output}: {exc}')
+
     def save_camera(stream_id, result):
         camera_dir = output / stream_id
         camera_dir.mkdir()

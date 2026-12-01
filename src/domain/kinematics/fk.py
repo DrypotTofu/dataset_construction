@@ -102,12 +102,9 @@ ARM_MDH = {
     ],
 }
 
-# How the 13 MDH rows consume CSV joint values joint_1..12 (T16 hypothesis,
-# to be validated against PLC): rows that are Revolute/Prismatic take one CSV
-# joint in order. Marked rows are driven; fixed rows are offsets only.
-# joint_1..12 -> the 10 driven MDH rows (j4,j5,j6,j7,j8,j9,j10,j11,j12,j13)
-# is one natural mapping; the exact assignment is confirmed in T16 against PLC.
-DRIVEN_MDH_ROWS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)  # indices 1..11 = j4..j14/15
+# T16 maps CSV joint_1 through joint_11 to these MDH rows in order.
+# joint_12 remains unused until the mapping is verified against live PLC data.
+DRIVEN_MDH_ROWS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
 
 
 def _link_transform(link: MDHLink, q: float) -> np.ndarray:
@@ -118,9 +115,11 @@ def _link_transform(link: MDHLink, q: float) -> np.ndarray:
     elif link.q_type == REVOLUTE:
         theta_deg = link.theta + q
         d = link.d
-    else:  # PRISMATIC
+    elif link.q_type == PRISMATIC:
         theta_deg = link.theta
         d = link.d + q
+    else:
+        raise ValueError(f'unsupported MDH joint type: {link.q_type!r}')
     a = link.a
     alpha_deg = link.alpha
     th = np.deg2rad(theta_deg)
@@ -145,16 +144,15 @@ def fk(arm_id: int, joints: list[float]) -> tuple[np.ndarray, np.ndarray]:
     the 11 driven rows in order (last value unused in this default).
     """
     links = ARM_MDH[arm_id]
-    if len(joints) < len(DRIVEN_MDH_ROWS):
-        raise ValueError(f'expected at least {len(DRIVEN_MDH_ROWS)} joint values')
+    driven = tuple(index for index, link in enumerate(links) if link.q_type in (REVOLUTE, PRISMATIC))
+    if driven != DRIVEN_MDH_ROWS:
+        raise ValueError(f'arm {arm_id}: MDH joint types disagree with the PLC joint mapping')
+    if len(joints) < len(driven):
+        raise ValueError(f'expected at least {len(driven)} joint values')
+    joint_by_row = dict(zip(driven, joints))
     T = np.eye(4)
-    q_iter = iter(joints)
     for idx, link in enumerate(links):
-        if idx in DRIVEN_MDH_ROWS and link.q_type != FIXED:
-            q = next(q_iter)
-        else:
-            q = 0.0
-        T = T @ _link_transform(link, q)
+        T = T @ _link_transform(link, joint_by_row.get(idx, 0.0))
     return T[:3, 3], T[:3, :3]
 
 

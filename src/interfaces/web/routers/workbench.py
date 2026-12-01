@@ -13,6 +13,7 @@ from infrastructure.config.vocabulary_catalog import VocabularyCatalog
 from infrastructure.persistence.annotations import AnnotationConflict
 from infrastructure.persistence.atomic_io import read_json
 from infrastructure.persistence.lineage import read_lineage
+from domain.fingerprints import sha256_json
 from application.export.workbench import DatasetWorkbench, WorkbenchConflict
 from infrastructure.persistence.workbench import create_dataset_workbench
 from infrastructure.process.acquisition import _acquisition
@@ -88,15 +89,17 @@ def create_router(index, profile=None) -> APIRouter:
 
     @router.post('/alignment/auto', status_code=202)
     def automatic(name: str):
-        with context(name) as workbench:
+        with index.mutation_lock, context(name) as workbench:
             if _acquisition.running():
                 raise HTTPException(409, '采集期间无法运行自动对齐')
             if workbench.revision:
                 raise HTTPException(409, '请先切换至自动对齐版本')
+            key = sha256_json(['alignment-auto', str(workbench.session), workbench.alignment_key])
             return _pipeline.start(
                 'alignment-auto', '自动对齐',
                 ['interfaces.cli', 'adjust', 'auto', '--session', str(workbench.session)],
-                data_root=index.root, session=workbench.session)
+                data_root=index.root, session=workbench.session,
+                idempotency_key=key, reuse_succeeded=False)
 
     @router.post('/alignment')
     def review(name: str, body: AlignmentReview):
@@ -120,32 +123,15 @@ def create_router(index, profile=None) -> APIRouter:
             return workbench.save_cleaning(body.model_dump(), body.key, body.base_revision)
 
     @router.get('/annotations')
-    @router.get('/fragments')
-    def fragments(name: str, migrate_legacy: bool = False, vocabulary: str | None = None):
+    def annotations(name: str, vocabulary: str | None = None):
         with context(name, vocabulary) as workbench:
-            editor = workbench.editor()
-            if migrate_legacy and editor['legacy_available']:
-                legacy = workbench.repo.read_legacy()
-                if not legacy.get('alignment_sha256') or legacy.get('alignment_revision') != 0:
-                    raise ValueError('legacy row migration requires the original revision and grid hash')
-                doc, report = workbench.repo.migrate(write=False)
-                editor.update(document=document_payload(workbench.with_cleaning(doc), True),
-                              migration=report, annotations_ready=False)
-            return editor
-
-    @router.put('/fragments')
-    def save_fragments(name: str, body: FragmentSave):
-        return save_annotation_document(name, body, annotation_only=False)
+            return workbench.editor()
 
     @router.put('/annotations')
     def save_annotations(name: str, body: FragmentSave):
-        return save_annotation_document(name, body, annotation_only=True)
-
-    def save_annotation_document(name, body, *, annotation_only):
         with index.mutation_lock, context(name, body.vocabulary_id) as workbench:
             doc = workbench.save(body.document, body.base_revision, body.key,
-                                 migrate=body.migrate_vocabulary, annotation_only=annotation_only,
-                                 cleaning_key=body.cleaning_key)
+                                 migrate=body.migrate_vocabulary, cleaning_key=body.cleaning_key)
             return {'document': document_payload(doc, True), 'base_revision': doc.revision,
                     'vocabulary': workbench.vocabulary.lock()}
 
@@ -195,14 +181,17 @@ def create_router(index, profile=None) -> APIRouter:
 
     @router.post('/export', status_code=202)
     def export(name: str, body: ExportRequest):
-        with context(name) as workbench:
+        with index.mutation_lock, context(name) as workbench:
             if _acquisition.running():
                 raise HTTPException(409, '采集期间无法生成数据集')
             workbench.selected(body.key, body.episodes)
             argv = ['interfaces.cli', 'dataset', 'generate', '--session', str(workbench.session),
                     '--source-key', body.key, *[f'--episode={item}' for item in body.episodes]]
+            key = sha256_json(['dataset-generate', str(workbench.session), body.key,
+                               sorted(set(body.episodes))])
             return _pipeline.start('dataset-generate', '生成数据集', argv, data_root=index.root,
-                                   session=workbench.session, config_hash=workbench.adjuster.config_hash)
+                                   session=workbench.session, config_hash=workbench.adjuster.config_hash,
+                                   idempotency_key=key, reuse_succeeded=False)
 
     @router.get('/jobs')
     def jobs(name: str):

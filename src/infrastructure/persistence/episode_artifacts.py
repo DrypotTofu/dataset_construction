@@ -7,16 +7,32 @@ import numpy as np
 
 from application.episode.builder import EpisodeBuildError
 from application.episode.validator import validate_episode
+from application.export.validation import InvalidDataError, validate_export_shapes
+from domain.paths import path_component
 from infrastructure.persistence.atomic_io import atomic_write_json
 
 
 def write_episodes(out, adjuster, spec, result, doc, revision, *, compact_names=False):
+    validated = []
+    names = set()
+    for index, episode in enumerate(result.episodes):
+        try:
+            name = f'{index:06d}' if compact_names else path_component(episode.episode_id)
+            validate_export_shapes(episode)
+        except (InvalidDataError, ValueError) as exc:
+            raise EpisodeBuildError(f'{episode.episode_id}: {exc}') from exc
+        if name.casefold() in names:
+            raise EpisodeBuildError(f'duplicate episode directory: {name}')
+        names.add(name.casefold())
+        validation = validate_episode(episode)
+        if not validation.ok:
+            raise EpisodeBuildError(f'{episode.episode_id}: {validation.problems}')
+        validated.append((episode, name, validation))
+
     out.mkdir()
     manifest_entries = []
-    for index, episode in enumerate(result.episodes):
-        target = out / (f'{index:06d}' if compact_names else episode.episode_id)
-        if target.parent != out or target.name in ('.', '..'):
-            raise EpisodeBuildError(f'invalid episode id: {episode.episode_id}')
+    for episode, name, validation in validated:
+        target = out / name
         target.mkdir()
         atomic_write_json(target / 'ir.json',
                           episode.to_dict(include_chunks=False))
@@ -35,9 +51,6 @@ def write_episodes(out, adjuster, spec, result, doc, revision, *, compact_names=
             for sample in episode.samples:
                 writer.writerow([sample.index, sample.timeline_timestamp_ns,
                                  *sample.action])
-        validation = validate_episode(episode)
-        if not validation.ok:
-            raise EpisodeBuildError(f'{episode.episode_id}: {validation.problems}')
         atomic_write_json(target / 'validation.json', validation.to_dict())
         manifest_entries.append({
             'episode_id': episode.episode_id,

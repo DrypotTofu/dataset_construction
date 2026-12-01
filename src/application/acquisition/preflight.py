@@ -40,17 +40,17 @@ def estimate_rate(cfg) -> dict:
         if source.get('enabled') is False:
             continue
         mvs = source.get('type') == 'mvs_camera_process'
-        w = int(source.get('width') or (2048 if mvs else 0))
-        h = int(source.get('height') or (1536 if mvs else 0))
+        w = int(source.get('width') or (2048 if mvs else 1280))
+        h = int(source.get('height') or (1536 if mvs else 720))
         pixels += w * h
         fps = float(source.get('target_fps') or source.get('fps') or
-                    (39 if mvs else DEFAULT_ROWS_PER_S))
+                    (39 if mvs else 60))
         pixels_per_s += w * h * fps
         rows_per_s = max(rows_per_s, fps)
         cams.append(f"{source.get('name')} {w}x{h}")
     if not pixels:
         return {'gb_per_minute': EST_GB_PER_MINUTE, 'mb_per_row': None,
-                'pixels': 0, 'cameras': [], 'basis': '无启用相机：按整机默认值'}
+                'pixels': 0, 'cameras': [], 'rows_per_s': None, 'basis': '无启用相机：按整机默认值'}
     mb_per_row = EST_MB_PER_ROW_FULL_RIG * pixels / FULL_RIG_PIXELS
     gb_per_min = EST_MB_PER_ROW_FULL_RIG * pixels_per_s / FULL_RIG_PIXELS * 60 / 1024
     return {'gb_per_minute': round(gb_per_min, 2),

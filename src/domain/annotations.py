@@ -6,17 +6,13 @@ particular output grid and are never persisted as the primary key.  Each
 segment stores both ``instruction_id`` and a text snapshot so a later vocabulary
 change cannot silently alter the meaning of historical data.
 
-v1 annotations (``start_row`` / ``end_row`` only) are migrated explicitly by
-:func:`migrate_legacy_annotation`; migration requires the row->time mapping of a
-known alignment revision and refuses to guess when it is missing.
 """
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable
+from typing import Any, Iterable
 
-from domain.timeline import NS_PER_MS, TimeRange, Timeline, TimelineError
+from domain.timeline import NS_PER_MS, TimeRange, Timeline
 
 
 def _annotation_ns(value: Any) -> int:
@@ -131,13 +127,19 @@ class SegmentAnnotation:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> 'SegmentAnnotation':
+        flags = data.get('quality_flags')
+        if isinstance(flags, str):
+            flags = (flags,) if flags else ()
+        if flags is not None and (not isinstance(flags, (tuple, list))
+                                  or any(not isinstance(flag, str) or not flag for flag in flags)):
+            raise AnnotationError('quality_flags must contain non-empty strings')
         return cls(
             start_ns=_annotation_ns(data['start_ns']),
             end_ns=_annotation_ns(data['end_ns']),
             subtask_id=data['subtask_id'],
             instruction_id=data['instruction_id'],
             instruction=data['instruction'],
-            quality_flags=tuple(data.get('quality_flags') or ()),
+            quality_flags=tuple(flags or ()),
             corrective=bool(data.get('corrective', False)),
             segment_id=str(data.get('segment_id', '')),
         )
@@ -234,6 +236,7 @@ class AnnotationDocument:
             data['exclusion_reasons'] = dict(self.exclusion_reasons)
         if self.vocabulary_lock:
             data['vocabulary_lock'] = dict(self.vocabulary_lock)
+        if self.alignment_review_key or self.vocabulary_lock:
             data['alignment_review_key'] = self.alignment_review_key
         if self.cleaning_key:
             data['cleaning_key'] = self.cleaning_key
@@ -249,8 +252,7 @@ class AnnotationDocument:
         schema = int(data.get('schema_version', 1))
         if schema != 2:
             raise AnnotationError(
-                f'annotations schema_version {schema!r} is not v2; run the '
-                'explicit v1 migration instead of loading it as v2')
+                f'unsupported annotations schema_version {schema!r}; expected 2')
         task = data.get('task')
         return cls(
             reference_timeline_id=data['reference_timeline_id'],
@@ -385,155 +387,8 @@ class AnnotationDocument:
 
 
 # ---------------------------------------------------------------------------
-# v1 -> v2 migration
+# Segment range utilities
 # ---------------------------------------------------------------------------
-
-def _legacy_instruction_id(path: Iterable[str] | None, instruction: str,
-                           lookup: Callable[[list[str], str], str] | None) -> str:
-    parts = [str(p) for p in (path or ()) if str(p).strip()]
-    if lookup is not None:
-        return lookup(parts, instruction)
-    digest = hashlib.sha1(instruction.encode('utf-8')).hexdigest()[:8]
-    return '.'.join(parts + [digest]) if parts else f'legacy.{digest}'
-
-
-def migrate_legacy_annotation(
-    legacy: dict[str, Any],
-    *,
-    row_timestamps_ns: list[int],
-    alignment_revision: int,
-    reference_timeline_id: str,
-    task: TaskRef | None = None,
-    instruction_id_for: Callable[[list[str], str], str] | None = None,
-) -> tuple[AnnotationDocument, dict[str, Any]]:
-    """Convert a row-based v1 annotation to a nanosecond v2 document.
-
-    ``row_timestamps_ns[i]`` is the reference-timeline timestamp of alignment
-    row ``i`` (increasing).  Raises :class:`AnnotationError` when no usable
-    mapping exists: silent conversion of unknown row semantics is forbidden
-    (plan P1-05).
-    """
-    if not isinstance(legacy, dict):
-        raise AnnotationError('legacy annotation must be a dict')
-    if len(row_timestamps_ns) < 1:
-        raise AnnotationError('cannot migrate: empty row->timestamp mapping')
-    if any(b <= a for a, b in zip(row_timestamps_ns, row_timestamps_ns[1:])):
-        raise AnnotationError('row timestamps must be strictly increasing')
-    n = len(row_timestamps_ns)
-    if n > 1:
-        step_ns = int(round(
-            (row_timestamps_ns[-1] - row_timestamps_ns[0]) / (n - 1)))
-    else:
-        step_ns = NS_PER_MS * 33
-    step_ns = max(step_ns, 1)
-
-    def row_start(row: int) -> int:
-        if not 0 <= row < n:
-            raise AnnotationError(f'row {row} outside [0, {n})')
-        return row_timestamps_ns[row]
-
-    def row_end_exclusive(row: int) -> int:
-        if not 0 <= row < n:
-            raise AnnotationError(f'row {row} outside [0, {n})')
-        return (row_timestamps_ns[row + 1] if row + 1 < n
-                else row_timestamps_ns[row] + step_ns)
-
-    report: dict[str, Any] = {
-        'source': 'v1 rows',
-        'alignment_revision': alignment_revision,
-        'rows': n,
-        'step_ns': step_ns,
-        'migrated_segments': 0,
-        'skipped_segments': [],
-        'warnings': [],
-    }
-    segments: list[SegmentAnnotation] = []
-
-    trim = legacy.get('trim')
-    trim_range = None
-    if trim is not None:
-        try:
-            if not isinstance(trim, dict):
-                raise AnnotationError('trim must be an object')
-            start_row = trim['start_row']
-            end_row = trim['end_row']
-            if type(start_row) is not int or type(end_row) is not int:
-                raise AnnotationError('trim rows must be integers')
-            trim_range = TimeRange(row_start(start_row), row_end_exclusive(end_row))
-            report['trim'] = dict(trim_range.to_dict(), start_row=start_row,
-                                  end_row=end_row, alignment_revision=alignment_revision)
-        except (KeyError, TypeError, ValueError) as exc:
-            report['warnings'].append(f'cannot migrate trim: {exc}')
-            report['trim_unmapped'] = True
-
-    for i, seg in enumerate(legacy.get('segments') or ()):
-        tag = f'segments[{i}]'
-        if not isinstance(seg, dict):
-            report['skipped_segments'].append({'index': i, 'reason': 'not an object'})
-            continue
-        try:
-            start = row_start(int(seg['start_row']))
-            end = row_end_exclusive(int(seg['end_row']))
-        except (KeyError, TypeError, ValueError, AnnotationError) as exc:
-            report['skipped_segments'].append(
-                {'index': i, 'reason': f'bad row range: {exc}'})
-            continue
-        instruction = seg.get('instruction')
-        if not isinstance(instruction, str) or not instruction.strip():
-            report['skipped_segments'].append(
-                {'index': i, 'reason': 'empty instruction'})
-            continue
-        path = seg.get('path')
-        parts = [str(p) for p in path] if isinstance(path, (list, tuple)) else []
-        subtask_id = parts[-1] if parts else str(seg.get('subtask_id', ''))
-        if not subtask_id:
-            report['skipped_segments'].append(
-                {'index': i, 'reason': 'missing path/subtask_id'})
-            continue
-        segments.append(SegmentAnnotation(
-            start_ns=start,
-            end_ns=end,
-            subtask_id=subtask_id,
-            instruction_id=_legacy_instruction_id(path, instruction,
-                                                  instruction_id_for),
-            instruction=instruction.strip(),
-            corrective=bool(seg.get('corrective', False)),
-            quality_flags=('migrated_from_v1',),
-        ))
-        report['migrated_segments'] += 1
-
-    doc = AnnotationDocument(
-        reference_timeline_id=reference_timeline_id,
-        segments=tuple(segments),
-        task=task,
-        alignment_revision=alignment_revision,
-        status=str(legacy.get('status', 'pending')),
-        reviewed_by=str(legacy.get('reviewed_by', '')),
-        reviewed_at=str(legacy.get('reviewed_at', '')),
-        reject_reason=str(legacy.get('reject_reason', '')),
-        notes=str(legacy.get('notes', '')),
-        flags=tuple(legacy.get('flags') or ()),
-        trim=trim_range,
-        migrated_from={
-            'schema_version': int(legacy.get('version', 1)),
-            'alignment_revision': alignment_revision,
-            'rows': n,
-            'migrated_segments': report['migrated_segments'],
-            'trim': report.get('trim'),
-            'trim_unmapped': report.get('trim_unmapped', False),
-            'warnings': report['warnings'],
-        },
-    )
-    if doc.segments and doc.task is None:
-        report['warnings'].append(
-            'segments migrated but no task supplied; export will reject '
-            'until a session task is recorded')
-    if doc.segments:
-        segproblems = doc.validate()
-        if segproblems:
-            report['warnings'].extend(segproblems)
-    return doc, report
-
 
 def ensure_monotonic_segments(segments: Iterable[SegmentAnnotation]
                               ) -> tuple[SegmentAnnotation, ...]:

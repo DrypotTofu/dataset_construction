@@ -82,15 +82,19 @@ def validate_session(session_dir: Path, subsample: int = 30) -> dict:
         row = df.iloc[-1]
         p_fk, R_fk = fk(arm, [float(v) for v in joints[-1]])
         p_plc = pos[-1]
-        R_plc = plc_rotation_matrix(row)
         pos_err = float(np.linalg.norm(p_fk - p_plc))
-        rel = R_plc @ R_fk.T
-        rot_err = float(np.degrees(np.arccos(
-            np.clip((np.trace(rel) - 1) / 2, -1, 1))))
+        valid_quaternions = np.isfinite(q_norm) & (q_norm > 0)
+        rot_err = None
+        if valid_quaternions[-1]:
+            rel = plc_rotation_matrix(row) @ R_fk.T
+            rot_err = float(np.degrees(np.arccos(
+                np.clip((np.trace(rel) - 1) / 2, -1, 1))))
+        finite_norms = q_norm[np.isfinite(q_norm)]
         a = {
             'n_rows': int(len(df)),
-            'quat_norm_min': float(q_norm.min()),
-            'quat_norm_max': float(q_norm.max()),
+            'quat_norm_min': float(finite_norms.min()) if finite_norms.size else None,
+            'quat_norm_max': float(finite_norms.max()) if finite_norms.size else None,
+            'invalid_quaternions': int((~valid_quaternions).sum()),
             'joint_std_max': float(joints.std(axis=0).max()),
             'pos_step_max_mm': float(np.linalg.norm(
                 np.diff(pos, axis=0), axis=1).max(initial=0)),
@@ -98,7 +102,7 @@ def validate_session(session_dir: Path, subsample: int = 30) -> dict:
             'scope_pos_std_mm': scope.std(axis=0).round(3).tolist(),
             'joints_last': [round(float(v), 4) for v in joints[-1]],
             'fk_vs_plc_pos_err_mm': round(pos_err, 3),
-            'fk_vs_plc_rot_err_deg': round(rot_err, 3),
+            'fk_vs_plc_rot_err_deg': round(rot_err, 3) if rot_err is not None else None,
         }
         report['arms'][f'arm{arm}'] = a
         sub = df.iloc[::subsample]
@@ -154,12 +158,14 @@ def main() -> None:
 
     print(f'=== T16 validation: {args.session} ===')
     for arm, a in report['arms'].items():
-        print(f'  {arm}: n={a["n_rows"]} |q|=[{a["quat_norm_min"]:.6f},'
-              f'{a["quat_norm_max"]:.6f}] joint_std_max={a["joint_std_max"]:.4f} '
+        print(f'  {arm}: n={a["n_rows"]} |q|=[{a["quat_norm_min"]},'
+              f'{a["quat_norm_max"]}] joint_std_max={a["joint_std_max"]:.4f} '
               f'| FK-vs-PLC pos={a["fk_vs_plc_pos_err_mm"]} mm '
               f'rot={a["fk_vs_plc_rot_err_deg"]} deg')
     k = report['kabsch_base_to_scope']
-    if k:
+    if k and 'error' in k:
+        print(f'  Kabsch failed: {k["error"]}')
+    elif k:
         print(f'  Kabsch base->scope: n={k["n_pairs"]} rms={k["rms_mm"]} mm '
               f'rot={k["rot_deg"]} deg')
         for arm, r in k['per_arm_resid_mm'].items():

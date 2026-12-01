@@ -1,7 +1,7 @@
 """Controlled vocabulary models and validation rules."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Iterable
 
 
@@ -19,16 +19,14 @@ class VocabularyNode:
     instruction_ids: tuple[str, ...] = ()
 
     def instruction_id(self, index: int) -> str:
-        return self.instruction_ids[index] if self.instruction_ids else str(index)
+        return self.instruction_ids[index]
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {'id': self.id, 'label_zh': self.label_zh,
                                 'label_en': self.label_en}
         if self.instructions:
-            data['instructions'] = (
-                [{'id': key, 'text': text} for key, text in
-                 zip(self.instruction_ids, self.instructions)]
-                if self.instruction_ids else list(self.instructions))
+            data['instructions'] = [{'id': key, 'text': text} for key, text in
+                                    zip(self.instruction_ids, self.instructions)]
         if self.subtasks:
             data['subtasks'] = [s.to_dict() for s in self.subtasks]
         return data
@@ -37,10 +35,9 @@ class VocabularyNode:
 @dataclass
 class Vocabulary:
     version: str = ''
-    status: str = 'placeholder'
-    levels: list[dict[str, Any]] = field(default_factory=list)
+    status: str = 'finalized'
     tasks: tuple[VocabularyNode, ...] = ()
-    schema_version: int = 1
+    schema_version: int = 2
     vocabulary_id: str = ''
     digest: str = ''
 
@@ -52,37 +49,25 @@ class Vocabulary:
     def from_dict(cls, data: dict[str, Any]) -> 'Vocabulary':
         if not isinstance(data, dict):
             raise VocabularyError('vocabulary must be a mapping')
-        schema = data.get('schema_version', 1)
-        if type(schema) is not int or schema not in (1, 2):
+        schema = data.get('schema_version')
+        if type(schema) is not int or schema != 2:
             raise VocabularyError(f'schema_version: unsupported value {schema!r}')
-        formal = schema == 2
-        if formal:
-            for key in ('vocabulary_id', 'version'):
-                _required_text(data, key, key)
-            if data.get('status') != 'finalized':
-                raise VocabularyError('status: must be finalized')
-            if data.get('allow_custom_instruction') is not False:
-                raise VocabularyError('allow_custom_instruction: must be false')
-            entries = _entries(data.get('tasks'), 'tasks')
-            tasks = tuple(_formal_node(item, f'tasks[{i}]', task=True)
-                          for i, item in enumerate(entries))
-        else:
-            tasks = tuple(_node(item) for item in data.get('hierarchy', ()))
-        vocab = cls(version=str(data.get('version', '')),
-                    status=str(data.get('status', 'placeholder')),
-                    levels=list(data.get('levels') or ()),
-                    tasks=tasks, schema_version=schema,
-                    vocabulary_id=str(data.get('vocabulary_id', '')))
+        for key in ('vocabulary_id', 'version'):
+            _required_text(data, key, key)
+        if data.get('status') != 'finalized':
+            raise VocabularyError('status: must be finalized')
+        if data.get('allow_custom_instruction') is not False:
+            raise VocabularyError('allow_custom_instruction: must be false')
+        entries = _entries(data.get('tasks'), 'tasks')
+        tasks = tuple(_formal_node(item, f'tasks[{i}]', task=True)
+                      for i, item in enumerate(entries))
+        vocab = cls(version=data['version'], tasks=tasks, vocabulary_id=data['vocabulary_id'])
         problems = vocab.validate()
         if problems:
             raise VocabularyError('invalid vocabulary:\n  ' + '\n  '.join(problems))
         return vocab
 
     # -- queries ----------------------------------------------------------
-    @property
-    def placeholder(self) -> bool:
-        return self.status == 'placeholder'
-
     def task_ids(self) -> list[str]:
         return [t.id for t in self.tasks]
 
@@ -113,38 +98,6 @@ class Vocabulary:
     def is_valid_path(self, path: str | Iterable[str] | None) -> bool:
         return self.node_for_path(path) is not None
 
-    def instructions_for(self, path: str | Iterable[str] | None) -> tuple[str, ...]:
-        node = self.node_for_path(path)
-        return node.instructions if node else ()
-
-    def label_for_path(self, path: str | Iterable[str] | None,
-                       sep: str = ' / ') -> str:
-        parts = _normalise_path(path) or []
-        labels: list[str] = []
-        task = self.task(parts[0]) if parts else None
-        if task is None:
-            return ''
-        labels.append(task.label_en or task.label_zh or task.id)
-        if len(parts) > 1:
-            sub = next((s for s in task.subtasks if s.id == parts[1]), None)
-            if sub is not None:
-                labels.append(sub.label_en or sub.label_zh or sub.id)
-        return sep.join(labels)
-
-    def instruction_id_for(self, path: str | Iterable[str] | None,
-                           instruction: str) -> str:
-        """Stable id for one template text under a path."""
-        parts = _normalise_path(path) or []
-        node = self.node_for_path(parts)
-        prefix = '.'.join(parts) if parts else 'legacy'
-        if node is None:
-            return f'{prefix}.unknown'
-        try:
-            index = node.instructions.index(instruction.strip())
-        except ValueError:
-            return f'{prefix}.custom'
-        return node.instruction_id(index) if node.instruction_ids else f'{prefix}.{index}'
-
     def resolve_instruction(self, path: str | Iterable[str] | None,
                             instruction_id: str) -> str | None:
         parts = _normalise_path(path) or []
@@ -152,9 +105,7 @@ class Vocabulary:
         if node is None:
             return None
         for index, instruction in enumerate(node.instructions):
-            expected = (node.instruction_id(index) if node.instruction_ids
-                        else '.'.join([*parts, str(index)]))
-            if instruction_id == expected:
+            if instruction_id == node.instruction_id(index):
                 return instruction
         return None
 
@@ -177,19 +128,11 @@ class Vocabulary:
                 sub_seen.add(sub.id)
                 if not sub.instructions:
                     problems.append(f'{key}: instructions missing or empty')
-        for i, level in enumerate(self.levels):
-            if not isinstance(level, dict) or not level.get('id'):
-                problems.append(f'levels[{i}]: missing id')
         return problems
 
     def to_dict(self) -> dict[str, Any]:
-        if self.schema_version == 2:
-            return {'schema_version': 2, **self.lock(), 'status': self.status,
-                    'allow_custom_instruction': False,
-                    'tasks': [task.to_dict() for task in self.tasks]}
-        return {'version': self.version, 'status': self.status,
-                'levels': self.levels,
-                'hierarchy': [t.to_dict() for t in self.tasks]}
+        return {'schema_version': self.schema_version, **self.lock(), 'status': self.status,
+                'allow_custom_instruction': False, 'tasks': [task.to_dict() for task in self.tasks]}
 
 
 def _required_text(data: dict[str, Any], key: str, field: str) -> str:
@@ -226,19 +169,6 @@ def _formal_node(data: dict[str, Any], field: str, *, task: bool = False) -> Voc
                           tuple(instructions),
                           tuple(_formal_node(item, f'{field}.subtasks[{i}]')
                                 for i, item in enumerate(children)), tuple(ids))
-
-
-def _node(data: dict[str, Any]) -> VocabularyNode:
-    if not isinstance(data, dict) or not data.get('id'):
-        raise VocabularyError('every hierarchy node needs an id')
-    return VocabularyNode(
-        id=str(data['id']),
-        label_zh=str(data.get('label_zh', '')),
-        label_en=str(data.get('label_en', '')),
-        instructions=tuple(str(x) for x in data.get('instructions', ())
-                           if str(x).strip()),
-        subtasks=tuple(_node(s) for s in data.get('subtasks', ())),
-    )
 
 
 def _normalise_path(path: str | Iterable[str] | None) -> list[str] | None:

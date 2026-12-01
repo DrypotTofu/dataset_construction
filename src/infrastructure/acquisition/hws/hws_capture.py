@@ -186,6 +186,20 @@ class HwsCapture:
         the callback also receives host_arrival_ns as its fourth argument.
         Callbacks arrive on an SDK thread.
         """
+        if not self._inited or self._input or self._render:
+            raise HwsError('capture must be open and unused before starting')
+        try:
+            self._start_ports(device_index, width, height, fps, on_frame,
+                              buffer_count, include_host_arrival, frame_filter)
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                logger.exception('HWS capture rollback failed')
+            raise
+
+    def _start_ports(self, device_index, width, height, fps, on_frame,
+                     buffer_count, include_host_arrival, frame_filter) -> None:
         self._input = self.dll.HWS_CreateVideoInput()
         # hwnd = NULL -> callback-only render, no D3D resources.
         self._render = self.dll.HWS_CreateVideoRender(None)

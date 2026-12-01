@@ -44,7 +44,6 @@ SIZE_SAMPLE_S = 3.0           # how often the session folder is measured
 MARK_SESSION = '=== ACQ SESSION '
 MARK_STARTED = '=== ACQ RECORDING STARTED'
 MARK_STOPPED = '=== ACQ RECORDING STOPPED'
-MARK_DONE = '=== ACQ DONE '
 # Failure signatures inside the acquisition log: the session keeps running on
 # the remaining sources, so without surfacing these the operator sees
 # "recording" while a camera silently contributed zero frames.

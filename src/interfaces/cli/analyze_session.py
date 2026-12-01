@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from application.analysis.analyze_session import (
     analyze_cameras, analyze_cross_modal, analyze_trajectory, analyze_twincat,
 )
 from domain.alignment.camera_anchor import AlignmentError
+from infrastructure.persistence.atomic_io import atomic_write_text
 from infrastructure.persistence.analysis_inputs import load_session_data
 from infrastructure.persistence.session_reader import SessionReadError
 
@@ -23,7 +25,6 @@ def main() -> int:
 
     session_dir = args.session
     out_dir = args.out_dir or session_dir / 'alignment_analysis'
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     try:
         _, robot_df, cameras = load_session_data(session_dir)
@@ -33,6 +34,12 @@ def main() -> int:
 
     if robot_df is None or robot_df.empty:
         print('No robot pose data found.')
+        return 1
+
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f'无法创建分析输出目录 {out_dir}: {exc}', file=sys.stderr)
         return 1
 
     results = {}
@@ -46,8 +53,11 @@ def main() -> int:
 
     # Save summary JSON
     summary_path = out_dir / 'analysis_summary.json'
-    with open(summary_path, 'w', encoding='utf-8') as f:
-        json.dump(results, f, indent=2, ensure_ascii=False, default=str)
+    try:
+        atomic_write_text(summary_path, json.dumps(results, indent=2, ensure_ascii=False, default=str))
+    except OSError as exc:
+        print(f'无法写入分析摘要 {summary_path}: {exc}', file=sys.stderr)
+        return 1
     print(f'\n分析摘要已保存: {summary_path}')
 
     if make_plots:

@@ -7,8 +7,8 @@ With the endoscope fixed, the two point sets differ by a constant rigid
 transform (R_bs, t_bs). This module solves it from paired samples by
 least-squares (Kabsch) and reports the residual RMS.
 
-Requires session data where arms moved; run `solve_from_session` on >=2
-sessions to cross-validate consistency (rot < 1 deg, trans < 5 mm, per T16).
+Requires session data where arms moved. Use `cross_validate` with at least
+two sessions to compare consistency (rot < 1 deg, trans < 5 mm, per T16).
 """
 from __future__ import annotations
 
@@ -87,7 +87,7 @@ def cross_validate(sessions: list[Path]) -> dict:
         sols.append(sol)
     if len(sols) < 2:
         return {'error': f'need >=2 usable sessions, got {len(sols)}', 'solutions': sols,
-                'session_errors': errors, 'thresholds': thresholds, 'passed': False}
+                'pairwise': [], 'session_errors': errors, 'thresholds': thresholds, 'passed': False}
     # Pairwise differences of R (axis-angle) and t.
     diffs = []
     for i in range(len(sols)):

@@ -56,7 +56,7 @@ def recommend_action_phase(*, anchor_first_ns: int, trigger_origin_ns: int,
     camera-start relationship remain equivalent; the caller must state this
     limitation and validate with a new recording.
     """
-    if trigger_fps <= 0:
+    if not math.isfinite(trigger_fps) or not 0 < trigger_fps <= 1_000_000_000:
         raise ValueError('trigger_fps must be positive')
     period_ns = 1_000_000_000 / trigger_fps
     period_ticks = int(round(period_ns))

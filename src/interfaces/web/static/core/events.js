@@ -22,7 +22,9 @@
 
   function off(type, handler) {
     const set = listeners.get(type);
-    if (set) set.delete(handler);
+    if (!set) return;
+    set.delete(handler);
+    if (!set.size) listeners.delete(type);
   }
 
   function emit(type, detail) {

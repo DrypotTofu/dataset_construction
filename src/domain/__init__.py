@@ -29,7 +29,6 @@ from domain.annotations import (
     AnnotationError,
     InstructionRef,
     SegmentAnnotation,
-    migrate_legacy_annotation,
 )
 from domain.episode import EpisodeSpec, EpisodeSummary
 from domain.quality import Flags, QualityIssue, QualityReport
@@ -52,5 +51,5 @@ __all__ = [
     'ManualAdjustment', 'NS_PER_MS', 'NS_PER_S', 'QualityIssue', 'QualityReport',
     'SegmentAnnotation', 'SessionManifest', 'StereoLockedError', 'StreamSpec',
     'TimeRange', 'Timeline', 'TimelineError', 'TimelineSample', 'calculate_offset',
-    'migrate_legacy_annotation', 'ms_to_ns', 'ns_to_ms', 'resolve_scope',
+    'ms_to_ns', 'ns_to_ms', 'resolve_scope',
 ]
