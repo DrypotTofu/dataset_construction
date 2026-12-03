@@ -9,6 +9,7 @@ Worker output goes to each job's persistent log.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -24,9 +25,9 @@ from infrastructure.process.process_tree import (
     KILL_WAIT_S, kill_process_tree, process_group_kwargs,
 )
 from infrastructure.version import detect_code_version
-from infrastructure.process.job_execution import JOB_ID_ENV
-from infrastructure.process.job_execution import JOB_LOG_DIR_ENV
-from infrastructure.process.job_execution import JOB_ROOT_ENV
+from infrastructure.process.job_execution import (
+    JOB_ID_ENV, JOB_LOG_DIR_ENV, JOB_PROFILE_ENV, JOB_ROOT_ENV, finish_operation,
+)
 from application.jobs.job import RUNNING, Job
 from infrastructure.persistence.jobs import JobStore
 
@@ -70,14 +71,15 @@ class PipelineJobs:
               log_root: Path | None = None, *, session: Path | None = None,
               data_root: Path | None = None,
               idempotency_key: str | None = None, config_hash: str = '',
-              reuse_succeeded: bool = True) -> dict:
+              reuse_succeeded: bool = True, profile: dict | None = None) -> dict:
         if not argv or not isinstance(argv[0], str) or not argv[0] or argv[0].startswith('-'):
             raise ValueError('pipeline requires a Python module name')
         store = self._store(log_root, data_root)
         store.recover()
         job, created = store.create(
             kind, session=str(session) if session else None,
-            params={'label': label, 'argv': argv},
+            params={'label': label, 'argv': argv,
+                    **({'profile': profile} if profile is not None else {})},
             idempotency_key=idempotency_key, config_hash=config_hash,
             reuse_succeeded=reuse_succeeded)
         if created:
@@ -93,12 +95,16 @@ class PipelineJobs:
         started = datetime.fromisoformat(job.started_at or job.created_at).timestamp()
         elapsed = (datetime.fromisoformat(job.finished_at).timestamp() - started
                    if job.finished_at else None)
+        result = job.result or {}
         return {'id': job.id, 'kind': job.kind, 'label': job.params.get('label', job.kind),
                 'session': job.session,
                 'status': status, 'job_status': job.status, 'started_at': started,
                 'elapsed_s': elapsed, 'exit_code': (job.result or {}).get('exit_code'),
                 'stage': (job.result or {}).get('stage'),
                 'progress': (job.result or {}).get('progress'),
+                **{field: result[field] for field in (
+                    'revision', 'activated', 'quality_ok', 'forced', 'can_force', 'quality_summary')
+                   if field in result},
                 'error': job.error}
 
     @staticmethod
@@ -138,6 +144,9 @@ class PipelineJobs:
         env[JOB_ROOT_ENV] = str(store.root.resolve())
         env[JOB_ID_ENV] = job.id
         env[JOB_LOG_DIR_ENV] = str(store.logs_dir.resolve())
+        env.pop(JOB_PROFILE_ENV, None)
+        if 'profile' in job.params:
+            env[JOB_PROFILE_ENV] = json.dumps(job.params['profile'], ensure_ascii=True)
         try:
             job = store.start(job)
             if job.status != RUNNING:
@@ -187,13 +196,7 @@ class PipelineJobs:
                 latest = store.get(job.id)
                 if latest is None or not latest.active:
                     return
-                if latest.cancel_requested:
-                    store.cancel(latest)
-                elif code != 0:
-                    latest.result = {**(latest.result or {}), 'exit_code': code}
-                    store.fail(latest, f'process returned {code}')
-                else:
-                    store.finish(latest, result={**(latest.result or {}), 'exit_code': 0})
+                finish_operation(store, latest, code)
         except Exception as exc:
             logger.exception('Pipeline worker %s failed', job.id)
             try:

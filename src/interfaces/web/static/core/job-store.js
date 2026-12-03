@@ -21,6 +21,18 @@
     return (job && (job.label || job.kind)) || '后台任务';
   }
 
+  function alignmentResult(job) {
+    if (typeof job.quality_ok !== 'boolean') return null;
+    return {
+      revision: job.revision,
+      activated: job.activated,
+      qualityOk: job.quality_ok,
+      forced: job.forced,
+      canForce: job.can_force,
+      summary: job.quality_summary,
+    };
+  }
+
   function start(job, meta) {
     meta = meta || {};
     const id = job && job.id;
@@ -39,6 +51,7 @@
         startedAt: startedAt || Date.now() / 1000,
         elapsedS: job.elapsed_s || null,
         exitCode: job.exit_code ?? null,
+        alignment: alignmentResult(job),
         error: job.error ?? null,
         log: '',
         cancelRequested: false,
@@ -90,6 +103,7 @@
         entry.stage = status.stage;
         entry.progress = status.progress;
         entry.exitCode = status.exit_code;
+        entry.alignment = alignmentResult(status);
         entry.error = status.error || null;
         if (status.status === 'running') {
           entry.status = 'running';

@@ -117,10 +117,14 @@ class RevisionStore:
         if not manifest:
             raise RevisionNotFound(f'revision v{revision:04d} has no manifest')
         quality = read_json(path / 'quality.json', default={}) or {}
+        forced = quality.get('ok') is not True and any(
+            event.get('revision') == revision and event.get('forced') is True
+            and event.get('event') in ('apply', 'force_activate')
+            for event in self.adjustments())
         return RevisionInfo(revision=revision, path=path, manifest=manifest,
                             quality=quality,
                             created_at=str(manifest.get('created_at', '')),
-                            is_current=(revision == self.current_revision()))
+                            is_current=(revision == self.current_revision()), forced=forced)
 
     def next_revision(self) -> int:
         reserved = (self.revision_number(path) for path in self.revisions_dir.iterdir()
@@ -132,8 +136,8 @@ class RevisionStore:
 
     def delete_failed(self, revision: int) -> None:
         info = self.read_info(revision)
-        if info.is_current or info.quality_ok:
-            raise RevisionError('only failed, inactive revisions can be deleted')
+        if info.is_current or info.quality_ok or info.forced:
+            raise RevisionError('only inactive revisions without a successful quality review or override can be deleted')
         path = info.path.resolve()
         root = self.revisions_dir.resolve()
         if path.parent != root or not root.is_relative_to(self.session_dir.resolve()):
@@ -201,7 +205,7 @@ class RevisionStore:
     # -- activation -------------------------------------------------------
     def require_usable(self, revision: int) -> RevisionInfo:
         info = self.read_info(revision)
-        if not info.quality_ok:
+        if not (info.quality_ok or info.forced):
             raise RevisionError(
                 f'revision v{revision:04d} failed quality validation')
         if info.manifest.get('grid_semantics') != GRID_SEMANTICS:
@@ -219,7 +223,8 @@ class RevisionStore:
         atomic_write_json(self.current_path, {
             'schema_version': 2,
             'revision': revision,
-            'quality_ok': True,
+            'quality_ok': info.quality_ok if info else True,
+            'forced': info.forced if info else False,
             'activated_at': _now(),
             'activation_id': uuid4().hex,
             'path': f'revisions/v{revision:04d}' if revision else 'auto',

@@ -1,7 +1,7 @@
 # 双腕机公共硬触发配置：同一外部 30 Hz 脉冲并接两台相机 Line0，共地，
 # 电平和接线须先按 MV-CS032-60GC 手册确认。两台相机开始取流后再开启脉冲。
 # 未接公共脉冲时请勿使用本配置；默认 default.yaml 仍保持连续采集。
-base_dir: G:\sessions
+base_dir: "D:\\session"
 session_name: null
 clock_source: host_realtime
 clock_offset_ns: 0

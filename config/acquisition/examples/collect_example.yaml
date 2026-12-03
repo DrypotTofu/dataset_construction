@@ -5,7 +5,7 @@
 
 # Root directory under which a new session directory is created.
 # An absolute path is recommended; change it to the desired data drive.
-base_dir: G:\sessions
+base_dir: "D:\\session"
 
 # Session directory name. Use null to generate a timestamp-based name automatically.
 # An explicit name must be unique and contain only letters, digits, '_', '.', or '-'.

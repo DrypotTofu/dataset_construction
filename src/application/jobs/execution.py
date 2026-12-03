@@ -18,6 +18,7 @@ class JobExecution(Protocol):
     def job_id(self) -> str: ...
     def check_running(self) -> None: ...
     def report_progress(self, stage: str, percent: int) -> None: ...
+    def report_result(self, fields: dict) -> None: ...
     def publish(self) -> ContextManager: ...
 
 
@@ -48,6 +49,12 @@ def report_job_progress(stage: str, percent: int) -> None:
     run = _execution.get()
     if run is not None:
         run.report_progress(stage, percent)
+
+
+def report_job_result(fields: dict) -> None:
+    run = _execution.get()
+    if run is not None:
+        run.report_result(fields)
 
 
 @contextmanager

@@ -179,7 +179,7 @@ class DatasetWorkbench:
         manifest = self.files.read_json(self.grid_path.with_name('manifest.json')) or {}
         ready = bool(self.alignment_inputs['grid'] and all(self.alignment_inputs['derived'].values()))
         gate_ok = (ready and bool(quality.get('ok'))
-                   and manifest.get('config_hash') == self.adjuster.config_hash
+                   and self.adjuster.matches_alignment_config(manifest, quality)
                    and manifest.get('capture_sha256') == self.alignment_inputs['capture']
                    and manifest.get('grid_sha256', self.alignment_inputs['grid']) == self.alignment_inputs['grid'])
         reviewed = review.get('streams', {}) if review.get('key') == self.alignment_key else {}
@@ -201,10 +201,14 @@ class DatasetWorkbench:
                             'error_ms': metrics.get(stream.id),
                             'camera_error_ms': camera_metrics.get(stream.id),
                             'review': reviewed.get(stream.id)})
-        gate_ok = gate_ok and all(s['coverage'] is not None and s['coverage'] >=
-                                  quality.get('gate', {}).get('min_coverage', 0.0) for s in streams)
+        gate = quality.get('gate', {})
+        if gate.get('stage') in (None, 'auto'):
+            gate_ok = gate_ok and all(s['coverage'] is not None and s['coverage'] >=
+                                      gate.get('min_coverage', 0.0) for s in streams)
+        active = self.adjuster.store.current()
         return {'revision': self.revision, 'key': self.alignment_key, 'ready': ready,
                 'gate_ok': gate_ok, 'quality': quality, 'streams': streams, 'fps': self.spec.fps,
+                'forced': bool(active and active.forced),
                 'anchor_stream_id': self.adjuster.anchor_stream_id,
                 'stages': {'camera': 'wrist_to_endoscope', 'robot': 'camera_group_to_robot'},
                 'reviewed': bool(streams and gate_ok and all(s['review'] for s in streams))}

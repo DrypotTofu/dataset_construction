@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import statistics
 from datetime import datetime
+from math import isfinite
 from pathlib import Path
 from typing import Any, ContextManager, Iterable, Protocol
 
@@ -28,11 +29,13 @@ from domain.alignment.matching import nearest_index
 from domain.alignment.revision import (
     GRID_SEMANTICS,
     RevisionConflict,
+    RevisionError,
     RevisionInfo,
     RevisionNotFound,
     timeline_rows_from_grid,
 )
 from domain.adjustments import (
+    DEFAULT_ADJUSTMENT_REASON,
     AdjustmentError,
     AdjustmentPreview,
     AdjustmentScope,
@@ -61,11 +64,14 @@ def _flag_set(row: dict[str, Any]) -> set[str]:
     return {flag for flag in str(raw).split(';') if flag}
 
 
-def _row_valid(row: dict[str, Any]) -> bool:
-    value = row.get('valid')
+def _as_bool(value: Any) -> bool:
     if isinstance(value, bool):
         return value
     return str(value).strip().lower() in ('true', '1', 'yes')
+
+
+def _row_valid(row: dict[str, Any]) -> bool:
+    return _as_bool(row.get('valid'))
 
 
 class ProcessingProfile(Protocol):
@@ -133,17 +139,16 @@ class AlignmentAdjuster:
         return None
 
     # -- automatic baseline ----------------------------------------------
+    def _align_offsets(self, offsets: dict[str, int]) -> AlignmentResult:
+        return self.store.align(
+            self.manifest, anchor_stream_id=self.anchor_stream_id,
+            other_stream_ids=self._image_stream_ids(), offsets_ns=offsets,
+            max_match_gap_ns=self.max_match_gap_ns, target_fps=self._grid_fps(),
+            joint_match=self.joint_match, required_robot_signals=self.required_robot_signals)
+
     def auto_result(self) -> AlignmentResult:
         if self._auto is None:
-            self._auto = self.store.align(
-                self.manifest,
-                anchor_stream_id=self.anchor_stream_id,
-                other_stream_ids=self._image_stream_ids(),
-                offsets_ns={},
-                max_match_gap_ns=self.max_match_gap_ns,
-                target_fps=self._grid_fps(),
-                joint_match=self.joint_match,
-                required_robot_signals=self.required_robot_signals)
+            self._auto = self._align_offsets({})
         return self._auto
 
     def auto_timeline(self) -> Timeline:
@@ -161,7 +166,7 @@ class AlignmentAdjuster:
         timeline_rows = timeline_rows_from_grid(result.rows, self.manifest.stream_ids)
         if not timeline_rows:
             raise ValueError('automatic alignment has no matched timeline samples')
-        quality = self._quality_for(result, base_coverage=None)
+        quality = self._quality_for(result)
         return self.store.save_baseline(result.rows, timeline_rows, quality, {
             'schema_version': 2,
             'session_id': self.manifest.session_id,
@@ -187,6 +192,17 @@ class AlignmentAdjuster:
     def config_hash(self) -> str:
         return self.profile.hash or sha256_json(self.profile.data)
 
+    def matches_alignment_config(self, manifest: dict, quality: dict) -> bool:
+        if manifest.get('config_hash') == self.config_hash:
+            return True
+        if 'stage' in quality.get('gate', {}):
+            return False
+        alignment = self.profile.alignment
+        manual = {key: value for key, value in alignment['manual'].items()
+                  if key not in ('min_robot_coverage', 'stage_gates')}
+        legacy = {**self.profile.data, 'alignment': {**alignment, 'manual': manual}}
+        return manifest.get('config_hash') == sha256_json(legacy)
+
     def revisions(self) -> list[RevisionInfo]:
         out = []
         for revision in self.store.list_revisions():
@@ -194,7 +210,8 @@ class AlignmentAdjuster:
         return out
 
     def revisions_payload(self) -> list[dict[str, Any]]:
-        return [info.to_dict() for info in self.revisions()]
+        return [{**info.to_dict(), 'can_force': self._can_force_revision(info)}
+                for info in self.revisions()]
 
     # -- sample lookup ----------------------------------------------------
     def _find_sample(self, stream_id: str, sample_id: str, *,
@@ -247,7 +264,7 @@ class AlignmentAdjuster:
                         stream_id: str | None = None,
                         group_id: str | None = None,
                         allow_individual_stereo_adjustment: bool | None = None,
-                        reason: str = 'manual visual synchronization',
+                        reason: str = DEFAULT_ADJUSTMENT_REASON,
                         created_by: str = '',
                         stage: str = AlignmentStage.ROBOT) -> ManualAdjustment:
         if stage not in AlignmentStage.ALL:
@@ -319,45 +336,25 @@ class AlignmentAdjuster:
         half = max(2, int(round(window_ns / max(step, 1))))
         start = max(0, center - half)
         end = min(n, center + half + 1)
-        before_offsets = self.current_offsets()
-        after_offsets = adjustment.offsets(before_offsets)
-
-        before = self.store.align(
-            self.manifest,
-            anchor_stream_id=self.anchor_stream_id,
-            other_stream_ids=self._image_stream_ids(),
-            offsets_ns=before_offsets,
-            max_match_gap_ns=self.max_match_gap_ns,
-            target_fps=self._grid_fps(),
-            joint_match=self.joint_match,
-            required_robot_signals=self.required_robot_signals,
-            row_window=(start, end))
-        after = self.store.align(
-            self.manifest,
-            anchor_stream_id=self.anchor_stream_id,
-            other_stream_ids=self._image_stream_ids(),
-            offsets_ns=after_offsets,
-            max_match_gap_ns=self.max_match_gap_ns,
-            target_fps=self._grid_fps(),
-            joint_match=self.joint_match,
-            required_robot_signals=self.required_robot_signals,
-            row_window=(start, end))
-        if not before.rows or not after.rows:
+        current = self.store.current()
+        before_rows = self._base_rows(current)
+        after_offsets = adjustment.offsets(current.offsets_ns if current else {})
+        after = self._align_offsets(after_offsets)
+        self._check_reference_grid(current, after)
+        self._check_base_revision(adjustment.base_revision)
+        quality = self._quality_for(after, stage=adjustment.stage, base_rows=before_rows)
+        before_window = before_rows[start:end]
+        after_window = after.rows[start:end]
+        if not before_window or not after_window:
             raise AdjustmentError('preview window produced no rows')
 
-        frame_index = max(0, min(center - start, len(after.rows) - 1))
-        frame_before = before.rows[frame_index]
-        frame_after = after.rows[frame_index]
-
-        def coverage(result: AlignmentResult) -> float:
-            if not result.rows:
-                return 0.0
-            return sum(1 for r in result.rows if _row_valid(r)) / len(result.rows)
-
-        before_cov = coverage(before)
-        after_cov = coverage(after)
+        frame_index = center - start
+        frame_before = before_window[frame_index]
+        frame_after = after_window[frame_index]
+        before_cov = sum(map(_row_valid, before_window)) / len(before_window)
+        after_cov = sum(map(_row_valid, after_window)) / len(after_window)
         over_gap = 0
-        for b_row, a_row in zip(before.rows, after.rows):
+        for b_row, a_row in zip(before_window, after_window):
             if _row_valid(b_row) and not _row_valid(a_row) \
                     and Flags.MATCH_GAP_EXCEEDED in _flag_set(a_row):
                 over_gap += 1
@@ -365,7 +362,7 @@ class AlignmentAdjuster:
         out_ranges: list[dict[str, int]] = []
         error_flags = {Flags.CAMERA_OUT_OF_RANGE, Flags.OUTSIDE_ROBOT_COVERAGE,
                        Flags.MATCH_GAP_EXCEEDED}
-        for rng in _ranges_for_flags(after.rows, error_flags):
+        for rng in _ranges_for_flags(after_window, error_flags):
             out_ranges.append({'start_ns': rng.start_ns, 'end_ns': rng.end_ns})
 
         warnings: list[str] = []
@@ -377,12 +374,7 @@ class AlignmentAdjuster:
             if len(values) > 1:
                 warnings.append(
                     f'双目组 {name} 各目偏移不一致 ({sorted(values)} ns)')
-        max_drop = float(self.profile.get('alignment', 'manual',
-                                          'max_coverage_drop', default=0.1))
-        if after_cov < before_cov - max_drop:
-            warnings.append(
-                f'预览窗口有效率下降 {before_cov - after_cov:.1%}，超过阈值 '
-                f'{max_drop:.1%}')
+        warnings.extend(quality['warnings'])
 
         residual = self._residual_drift(adjustment, anchor_targets, warnings)
 
@@ -398,20 +390,21 @@ class AlignmentAdjuster:
                 'sample_id': adjustment.anchor_sample_id,
                 'auto_timestamp_ns': adjustment.auto_timestamp_ns,
                 'target_robot_timestamp_ns': adjustment.target_robot_timestamp_ns,
-                'frame_index': before.rows[frame_index].get('anchor_frame_idx'),
+                'frame_index': frame_before.get('anchor_frame_idx'),
             },
             frame={
                 'before': _row_summary(frame_before, self.manifest),
                 'after': _row_summary(frame_after, self.manifest),
             },
             window_rows=[{'row': start + offset, **_row_summary(r, self.manifest)}
-                         for offset, r in enumerate(after.rows)],
+                         for offset, r in enumerate(after_window)],
             coverage_before=before_cov,
             coverage_after=after_cov,
             over_gap_count=over_gap,
             out_of_range_ranges=out_ranges,
             warnings=warnings,
             residual_drift=residual,
+            quality=quality,
         )
 
     def _residual_drift(self, adjustment: ManualAdjustment,
@@ -441,42 +434,39 @@ class AlignmentAdjuster:
                 'threshold_ns': threshold, 'suspected': suspected}
 
     # -- rebuild ----------------------------------------------------------
+    def _base_rows(self, current: RevisionInfo | None) -> list[dict[str, Any]]:
+        return self.store.read_grid(current.revision) if current else self.auto_result().rows
+
+    def _check_reference_grid(self, current: RevisionInfo | None, result: AlignmentResult) -> None:
+        if current is not None:
+            self.store.require_usable(current.revision)
+            if current.manifest.get('reference_grid_hash') != sha256_json(result.grid_timestamps_ns):
+                raise RevisionConflict('reference grid changed; revert to auto before rebuilding')
+
     def rebuild(self, adjustment: ManualAdjustment, *,
-                activate: bool = True, timeout_s: float = 60.0) -> RevisionInfo:
+                activate: bool = True, force: bool = False, force_reason: str = '',
+                timeout_s: float = 60.0) -> RevisionInfo:
         """Full derived rebuild of the alignment revision and optional switch."""
+        if force:
+            force_reason = adjustment.override_reason(force_reason)
+            if not activate or not force_reason:
+                raise AdjustmentError('forced rebuild requires activation and an explicit reason')
         with self.store.rebuild_lock(timeout_s):
             self._check_base_revision(adjustment.base_revision)
             current = self.current_revision()
             revision = self.store.next_revision()
             if revision <= current:
                 revision = current + 1
-            before_offsets = self.current_offsets()
+            current_info = self.store.current()
+            before_offsets = current_info.offsets_ns if current_info else {}
             after_offsets = adjustment.offsets(before_offsets)
-            result = self.store.align(
-                self.manifest,
-                anchor_stream_id=self.anchor_stream_id,
-                other_stream_ids=self._image_stream_ids(),
-                offsets_ns=after_offsets,
-                max_match_gap_ns=self.max_match_gap_ns,
-                target_fps=self._grid_fps(),
-                joint_match=self.joint_match,
-                required_robot_signals=self.required_robot_signals)
+            result = self._align_offsets(after_offsets)
             timeline_rows = timeline_rows_from_grid(result.rows,
                                                     self.manifest.stream_ids)
-            current_info = self.store.current()
-            grid_hash = sha256_json(result.grid_timestamps_ns)
-            if current_info is not None:
-                self.store.require_usable(current)
-                if current_info.manifest.get('reference_grid_hash') != grid_hash:
-                    raise RevisionConflict('reference grid changed; revert to auto before rebuilding')
-            base_coverage = None
-            if current_info is not None:
-                base_coverage = float(
-                    current_info.quality.get('metrics', {}).get('coverage', 0.0))
-            else:
-                # first manual revision: compare against the automatic baseline
-                base_coverage = float(self.auto_result().stats.get('coverage', 0.0))
-            quality = self._quality_for(result, base_coverage=base_coverage)
+            self._check_reference_grid(current_info, result)
+            quality = self._quality_for(result, stage=adjustment.stage,
+                                        base_rows=self._base_rows(current_info))
+            forced = force and quality['gate']['can_force']
             require_running_job()
             manifest = {
                 'schema_version': 2,
@@ -484,7 +474,7 @@ class AlignmentAdjuster:
                 'source_schema': self.manifest.source_schema,
                 'reference_timeline_id': REFERENCE_TIMELINE_ID,
                 'grid_semantics': GRID_SEMANTICS,
-                'reference_grid_hash': grid_hash,
+                'reference_grid_hash': sha256_json(result.grid_timestamps_ns),
                 'anchor_stream_id': self.anchor_stream_id,
                 'base_revision': adjustment.base_revision,
                 'adjustment': adjustment.to_dict(),
@@ -500,57 +490,96 @@ class AlignmentAdjuster:
                 'capture_sha256': self.store.capture_hashes(),
                 'created_at': _now(),
             }
-            info = self.store.write_revision(
-                revision, grid_rows=result.rows,
-                timeline_rows=timeline_rows,
-                manifest=manifest, quality=quality)
-            self.store.write_lineage(info, current_info)
-            self.store.append_adjustment({
-                'schema_version': 1,
-                'event': 'apply',
-                'revision': revision,
-                'base_revision': adjustment.base_revision,
-                'adjustment': adjustment.to_dict(),
-                'previous_offsets_ns': before_offsets,
-                'new_offsets_ns': after_offsets,
-                'quality_ok': quality['ok'],
-                'created_at': _now(),
-            })
-            if activate and quality['ok']:
-                with publish_job_output():
+            with publish_job_output():
+                info = self.store.write_revision(
+                    revision, grid_rows=result.rows, timeline_rows=timeline_rows,
+                    manifest=manifest, quality=quality)
+                self.store.write_lineage(info, current_info)
+                self.store.append_adjustment({
+                    'schema_version': 1,
+                    'event': 'apply',
+                    'revision': revision,
+                    'base_revision': adjustment.base_revision,
+                    'adjustment': adjustment.to_dict(),
+                    'previous_offsets_ns': before_offsets,
+                    'new_offsets_ns': after_offsets,
+                    'quality_ok': quality['ok'],
+                    'forced': forced,
+                    **({'force_reason': force_reason.strip()} if forced else {}),
+                    'created_at': _now(),
+                })
+                if activate and (quality['ok'] or forced):
                     info = self._switch_revision(revision)
             return info
 
-    def _quality_for(self, result: AlignmentResult,
-                     *, base_coverage: float | None) -> dict[str, Any]:
+    def _coverages(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        keys = {stream.stream_id: stream_column_key(stream.stream_id)
+                for stream in self.manifest.image_streams}
+        counts = dict.fromkeys(keys, 0)
+        valid_cameras = 0
+        for row in rows:
+            matches = {
+                stream_id: _as_bool(row.get(f'{key}.in_range')) and _as_bool(row.get(f'{key}.gap_ok'))
+                for stream_id, key in keys.items()
+            }
+            for stream_id, matched in matches.items():
+                counts[stream_id] += matched
+            valid_cameras += all(matches.values())
+        n = len(rows)
+        return {
+            'coverage': sum(map(_row_valid, rows)) / n if n else 0.0,
+            'camera_match_coverage': valid_cameras / n if n else 0.0,
+            'camera_coverage': {stream_id: count / n if n else 0.0
+                                for stream_id, count in counts.items()},
+        }
+
+    def _quality_for(self, result: AlignmentResult, *, stage: str = 'auto',
+                     base_rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         stats = result.stats
         evaluated = len(result.rows)
         valid_rows = stats.get('valid_rows', 0)
         pose_rows = stats.get('pose_valid_rows', 0)
         invalid_rows = evaluated - valid_rows
         coverage = stats.get('coverage', 0.0)
-        camera_ratio = (valid_rows / pose_rows) if pose_rows else 0.0
+        pose_coverage = pose_rows / evaluated if evaluated else 0.0
+        coverages = self._coverages(result.rows)
+        camera_ratio = coverages['camera_match_coverage']
         min_coverage = float(self.profile.get('alignment', 'min_coverage',
                                               default=0.5))
-        max_drop = float(self.profile.get('alignment', 'manual',
-                                          'max_coverage_drop', default=0.1))
+        min_robot = self.profile.get('alignment', 'manual', 'min_robot_coverage', default=0.99)
+        options = self.profile.get('alignment', 'manual', 'stage_gates', stage, default={})
+        camera_stage = stage == AlignmentStage.CAMERA
+        max_drop = options.get('max_anchor_coverage_drop', 0.0) if camera_stage else options.get('max_coverage_drop')
+        if max_drop is None:
+            max_drop = self.profile.get('alignment', 'manual', 'max_coverage_drop', default=0.1)
+        camera_coverage = coverages['camera_coverage']
+        baseline = self._coverages(base_rows) if base_rows is not None else None
+        compared = camera_coverage[self.anchor_stream_id] if camera_stage else coverage
+        base = ((baseline['camera_coverage'][self.anchor_stream_id] if camera_stage
+                 else baseline['coverage']) if baseline is not None else None)
+        failures = []
+        warnings: list[str] = []
+        if stage != 'auto' and (pose_rows == 0 or pose_coverage < min_robot):
+            failures.append('robot_coverage')
+            warnings.append(f'robot coverage {pose_coverage:.1%} < required {min_robot:.1%}')
+        if camera_stage and compared <= 0:
+            failures.append('anchor_coverage')
+            warnings.append('reference camera has no valid matches')
+        if not camera_stage and (valid_rows == 0 or coverage < min_coverage):
+            failures.append('min_coverage')
+            warnings.append(f'coverage {coverage:.1%} < required {min_coverage:.1%}')
+        if base is not None and base - compared > max_drop + 1e-12:
+            failures.append('coverage_drop')
+            label = f'{self.anchor_stream_id} coverage' if camera_stage else 'coverage'
+            warnings.append(f'{label} dropped from {base:.1%} to {compared:.1%} '
+                            f'(max drop {max_drop:.1%})')
 
         flags: dict[str, int] = {}
         for row in result.rows:
             for flag in _flag_set(row):
                 flags[flag] = flags.get(flag, 0) + 1
 
-        warnings: list[str] = []
-        ok = valid_rows > 0 and coverage >= min_coverage
-        if coverage < min_coverage:
-            warnings.append(
-                f'coverage {coverage:.1%} < required {min_coverage:.1%}')
-        if base_coverage is not None and coverage < base_coverage - max_drop:
-            ok = False
-            warnings.append(
-                f'coverage dropped from {base_coverage:.1%} to {coverage:.1%} '
-                f'(max drop {max_drop:.1%})')
-        if pose_rows and camera_ratio < 0.5:
+        if camera_ratio < 0.5:
             warnings.append(
                 f'camera match validity {camera_ratio:.2%} is low')
         if self._grid_fps() is not None:
@@ -570,7 +599,9 @@ class AlignmentAdjuster:
             'valid_rows': valid_rows,
             'invalid_rows': invalid_rows,
             'coverage': coverage,
-            'pose_coverage': stats.get('pose_coverage', 0.0),
+            'pose_coverage': pose_coverage,
+            'camera_coverage': camera_coverage,
+            'base_camera_coverage': baseline['camera_coverage'] if baseline else None,
             'invalid_robot_fields': stats.get('invalid_robot_fields', {}),
             'camera_valid_ratio': camera_ratio,
             'out_of_range_rows': stats.get('out_of_range_rows', 0),
@@ -582,13 +613,20 @@ class AlignmentAdjuster:
             'camera_clocks': stats.get('camera_clocks', {}),
             'anchor_stream_id': self.anchor_stream_id,
         }, flags=dict(sorted(flags.items())))
-        report.ok = ok
+        report.ok = not failures
         report.generated_at = _now()
         payload = report.to_dict()
         payload['warnings'] = warnings
         payload['gate'] = {
+            'stage': stage,
+            'metric': self.anchor_stream_id if camera_stage else 'coverage',
+            'coverage': compared,
+            'base_coverage': base,
             'min_coverage': min_coverage,
+            'min_robot_coverage': min_robot if stage != 'auto' else None,
             'max_coverage_drop': max_drop,
+            'failures': failures,
+            'can_force': failures == ['coverage_drop'],
         }
         # Surface the strongest problems as explicit issues for the UI.  Edge
         # rows outside robot coverage are expected; the gate is coverage-based.
@@ -607,13 +645,29 @@ class AlignmentAdjuster:
                 'reason': f'alignment revision {revision}',
                 'marked_at': _now()} if stale else None
 
+    def _can_force_revision(self, info: RevisionInfo) -> bool:
+        minimum_robot = self.profile.get('alignment', 'manual', 'min_robot_coverage', default=0.99)
+        return info.can_force and info.quality.get('metrics', {}).get('pose_coverage', 0) >= minimum_robot
+
     def _switch_revision(self, revision: int, *,
-                         redo: list[int] | None = None) -> RevisionInfo | None:
+                         redo: list[int] | None = None, force_reason: str = '',
+                         operator: str = '') -> RevisionInfo | None:
         if revision > 0:
-            info = self.store.require_usable(revision)
+            info = self.store.read_info(revision) if force_reason else self.store.require_usable(revision)
+            if info.manifest.get('grid_semantics') != GRID_SEMANTICS:
+                raise RevisionError('revision predates the fixed robot grid; rebuild it')
             if info.manifest.get('reference_grid_hash') != sha256_json(
                     self.auto_result().grid_timestamps_ns):
                 raise RevisionConflict('revision uses a different automatic reference grid')
+            if force_reason and not info.quality_ok:
+                if not self._can_force_revision(info):
+                    raise RevisionError('this revision has a quality failure that cannot be overridden')
+                self.store.append_adjustment({
+                    'schema_version': 1, 'event': 'force_activate', 'revision': revision,
+                    'base_revision': self.current_revision(), 'forced': True,
+                    'force_reason': force_reason, 'operator': operator,
+                    'quality_ok': False, 'created_at': _now(),
+                })
         if revision == self.current_revision():
             return self.store.current()
         return self.store.switch_current(
@@ -630,11 +684,17 @@ class AlignmentAdjuster:
                 f'revision {current}; reload and retry')
 
     # -- activation / undo / redo ----------------------------------------
-    def activate(self, revision: int) -> RevisionInfo | None:
+    def activate(self, revision: int, *, force: bool = False, force_reason: str = '',
+                 operator: str = '', base_revision: int | None = None) -> RevisionInfo | None:
+        if force and (revision == 0 or not force_reason.strip()):
+            raise AdjustmentError('forced activation requires a manual revision and an explicit reason')
         with self._revision_lock():
             if revision < 0:
                 raise RevisionNotFound('revision must be >= 0')
-            return self._switch_revision(revision)
+            if base_revision is not None:
+                self._check_base_revision(base_revision)
+            return self._switch_revision(revision, force_reason=force_reason.strip() if force else '',
+                                         operator=operator)
 
     def revert_to_auto(self) -> None:
         self.activate(0)
@@ -684,15 +744,19 @@ class AlignmentAdjuster:
 # ---------------------------------------------------------------------------
 
 def _row_summary(row: dict[str, Any], manifest: SessionManifest) -> dict[str, Any]:
+    def number(value: Any, convert=float) -> Any:
+        parsed = None if value in (None, '') else convert(value)
+        return None if isinstance(parsed, float) and not isfinite(parsed) else parsed
+
     streams: dict[str, Any] = {}
     for spec in manifest.image_streams:
         key = stream_column_key(spec.stream_id)
         streams[spec.stream_id] = {
             'sample_id': row.get(f'{key}.source_sample_id'),
-            'error_ms': row.get(f'{key}.match_error_ms'),
-            'camera_error_ms': row.get(f'{key}.camera_match_error_ms'),
-            'in_range': row.get(f'{key}.in_range'),
-            'gap_ok': row.get(f'{key}.gap_ok'),
+            'error_ms': number(row.get(f'{key}.match_error_ms')),
+            'camera_error_ms': number(row.get(f'{key}.camera_match_error_ms')),
+            'in_range': number(row.get(f'{key}.in_range'), _as_bool),
+            'gap_ok': number(row.get(f'{key}.gap_ok'), _as_bool),
             'timestamp_kind': row.get(f'{key}.timestamp_kind'),
             'source_timestamp_ns': (str(row[f'{key}.source_timestamp_ns'])
                                     if row.get(f'{key}.source_timestamp_ns') is not None else None),
@@ -704,7 +768,7 @@ def _row_summary(row: dict[str, Any], manifest: SessionManifest) -> dict[str, An
         }
     robot: dict[str, Any] = {}
     for arm in range(1, 5):
-        values = [row.get(f'arm{arm}_scope_position_{c}') for c in ('x', 'y', 'z')]
+        values = [number(row.get(f'arm{arm}_scope_position_{c}')) for c in ('x', 'y', 'z')]
         if any(v is not None for v in values):
             robot[f'arm{arm}'] = values
     return {
@@ -713,7 +777,7 @@ def _row_summary(row: dict[str, Any], manifest: SessionManifest) -> dict[str, An
         'quality_flags': sorted(_flag_set(row)),
         'streams': streams,
         'robot_scope_position_mm': robot,
-        'anchor_frame_idx': row.get('anchor_frame_idx'),
+        'anchor_frame_idx': number(row.get('anchor_frame_idx'), int),
     }
 
 

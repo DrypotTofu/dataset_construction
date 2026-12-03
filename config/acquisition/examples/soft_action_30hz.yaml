@@ -1,4 +1,4 @@
-base_dir: G:\sessions
+base_dir: "D:\\session"
 session_name: null
 clock_source: host_realtime
 clock_offset_ns: 0

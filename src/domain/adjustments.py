@@ -22,6 +22,7 @@ from typing import Any
 from domain.session import SessionManifest
 from domain.streams import StreamSpec
 
+DEFAULT_ADJUSTMENT_REASON = 'manual visual synchronization'
 
 class AdjustmentError(ValueError):
     """Invalid manual adjustment."""
@@ -176,12 +177,16 @@ class ManualAdjustment:
     base_revision: int = 0
     revision: int = 0
     group_id: str | None = None
-    reason: str = 'manual visual synchronization'
+    reason: str = DEFAULT_ADJUSTMENT_REASON
     created_by: str = ''
     created_at: str = ''
     schema_version: int = 1
     stereo_sync_broken: bool = False
     stage: str = AlignmentStage.ROBOT
+
+    def override_reason(self, explicit: str) -> str:
+        reason = self.reason.strip()
+        return explicit.strip() or (reason if reason != DEFAULT_ADJUSTMENT_REASON else '')
 
     def __post_init__(self) -> None:
         if self.schema_version != 1:
@@ -231,7 +236,7 @@ class ManualAdjustment:
                auto_timestamp_ns: int, target_robot_timestamp_ns: int,
                base_revision: int = 0, revision: int = 0,
                group_id: str | None = None,
-               reason: str = 'manual visual synchronization',
+               reason: str = DEFAULT_ADJUSTMENT_REASON,
                created_by: str = '', created_at: str | None = None,
                stereo_sync_broken: bool = False,
                stage: str = AlignmentStage.ROBOT) -> 'ManualAdjustment':
@@ -341,6 +346,7 @@ class AdjustmentPreview:
     out_of_range_ranges: list[dict[str, int]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     residual_drift: dict[str, Any] | None = None
+    quality: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -356,6 +362,9 @@ class AdjustmentPreview:
             'out_of_range_ranges': self.out_of_range_ranges,
             'warnings': self.warnings,
             'residual_drift': self.residual_drift,
+            'quality': self.quality,
+            'can_apply': self.quality.get('ok', False),
+            'can_force': self.quality.get('gate', {}).get('can_force', False),
         }
 
 
@@ -369,7 +378,7 @@ def adjustment_from_request(manifest: SessionManifest, *,
                             stream_id: str | None = None,
                             group_id: str | None = None,
                             allow_individual_stereo_adjustment: bool = False,
-                            reason: str = 'manual visual synchronization',
+                            reason: str = DEFAULT_ADJUSTMENT_REASON,
                             created_by: str = '',
                             stage: str = AlignmentStage.ROBOT,
                             ) -> ManualAdjustment:

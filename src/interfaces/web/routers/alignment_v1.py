@@ -19,8 +19,9 @@ from application.alignment.adjuster import AlignmentAdjuster, _row_summary
 from infrastructure.persistence.alignment_workspace import create_alignment_adjuster
 from infrastructure.persistence.alignment_inputs import load_camera_track
 from infrastructure.persistence.alignment_revisions import RevisionConflict, RevisionError
-from infrastructure.config.profiles import build_effective_profile
-from domain.adjustments import AdjustmentError, StereoLockedError
+from infrastructure.config.profiles import default_processing_profile
+from application.jobs.execution import report_job_result
+from domain.adjustments import DEFAULT_ADJUSTMENT_REASON, AdjustmentError, StereoLockedError
 from domain.fingerprints import sha256_json
 from infrastructure.process.job_execution import run_operation
 from infrastructure.persistence.lineage import read_stale
@@ -41,10 +42,19 @@ class AdjustmentIn(BaseModel):
     window_ns: int | None = Field(default=None, ge=1, le=60_000_000_000)
     anchor_targets: list[tuple[str, int]] = Field(default_factory=list, max_length=16)
     allow_individual_stereo_adjustment: bool | None = None
-    reason: str = 'manual visual synchronization'
+    reason: str = DEFAULT_ADJUSTMENT_REASON
     created_by: str = 'operator'
     workbench_key: str | None = None
     preview_proof: str | None = None
+    force: bool = False
+    force_reason: str = Field(default='', max_length=1000)
+
+
+class ActivationIn(BaseModel):
+    force: bool = False
+    force_reason: str = Field(default='', max_length=1000)
+    created_by: str = 'operator'
+    base_revision: int | None = Field(default=None, ge=0)
 
 
 class PreviewFrameIn(BaseModel):
@@ -60,7 +70,7 @@ class PreviewBatchIn(BaseModel):
 
 def create_router(index, profile=None) -> APIRouter:
     router = APIRouter(prefix='/api/v1', tags=['alignment-v1'])
-    merged_profile = profile or build_effective_profile()
+    merged_profile = profile or default_processing_profile()
     frames = FrameService(index)
 
     def preview_proof(adjuster: AlignmentAdjuster, body: AdjustmentIn) -> str:
@@ -69,7 +79,7 @@ def create_router(index, profile=None) -> APIRouter:
         current = create_dataset_workbench(adjuster.session_dir, adjuster.profile)
         if body.workbench_key != current.alignment_key:
             raise HTTPException(409, 'alignment changed; reload and preview again')
-        args = body.model_dump(exclude={'preview_proof'})
+        args = body.model_dump(exclude={'preview_proof', 'force', 'force_reason'})
         key = sha256_json({'session': str(adjuster.session_dir), 'adjustment': args})
         return hmac.digest(_preview_secret, key.encode('ascii'), 'sha256').hex()
 
@@ -194,15 +204,9 @@ def create_router(index, profile=None) -> APIRouter:
         except (AdjustmentError, ValueError) as exc:
             raise HTTPException(422, {'error': str(exc)}) from exc
         payload = result.to_dict()
-        payload['delta_ms'] = result.delta_ns / 1_000_000
-        drop = adjuster.profile.get('alignment', 'manual', 'max_coverage_drop', default=0.1)
-        payload['can_apply'] = result.coverage_after > 0 and (
-            result.coverage_after >= result.coverage_before - drop)
         payload['reference_timestamp_ns'] = str(result.frame['after']['timeline_timestamp_ns'])
-        if body.workbench_key is not None:
-            proof = preview_proof(adjuster, body)
-            if payload['can_apply']:
-                payload['preview_proof'] = proof
+        if body.workbench_key is not None and (payload['can_apply'] or payload['can_force']):
+            payload['preview_proof'] = preview_proof(adjuster, body)
         return payload
 
     @router.post('/sessions/{name}/alignment/adjustments')
@@ -212,8 +216,11 @@ def create_router(index, profile=None) -> APIRouter:
         if body.workbench_key is not None:
             if (not body.preview_proof or not body.preview_proof.isascii()
                     or not hmac.compare_digest(preview_proof(adjuster, body), body.preview_proof)):
-                raise HTTPException(409, 'applying this draft requires its latest successful preview')
+                raise HTTPException(409, 'applying this draft requires its latest applicable preview')
         adjustment = _adjustment(adjuster, body)
+        force_reason = adjustment.override_reason(body.force_reason) if body.force else ''
+        if body.force and (not activate or not force_reason):
+            raise HTTPException(422, 'forced rebuild requires activation and an explicit reason')
         if background:
             from infrastructure.process.pipeline import _pipeline
             argv = ['interfaces.cli', 'adjust', 'apply', '--session', str(adjuster.session_dir),
@@ -228,19 +235,23 @@ def create_router(index, profile=None) -> APIRouter:
                          else '--no-allow-individual-stereo']
             if not activate:
                 argv += ['--no-activate']
+            if body.force:
+                argv += ['--force', f'--force-reason={force_reason}']
             key = sha256_json({'argv': argv, 'profile': adjuster.config_hash,
                                'code': adjuster.code_version})
             job = _pipeline.start('adjust-apply', '重建对齐', argv, data_root=index.root,
                                   session=adjuster.session_dir, idempotency_key=key,
-                                  config_hash=adjuster.config_hash)
+                                  config_hash=adjuster.config_hash, profile=adjuster.profile.data)
             return JSONResponse(job, status_code=202)
         try:
             result = []
 
             def rebuild():
-                info = adjuster.rebuild(adjustment, activate=activate)
+                info = adjuster.rebuild(adjustment, activate=activate, force=body.force,
+                                        force_reason=force_reason)
+                report_job_result(info.rebuild_result())
                 result.append(info)
-                return 0 if info.quality_ok else 3
+                return 0
 
             run_operation(adjuster.session_dir, 'adjust-apply',
                           body.model_dump(), key=None,
@@ -254,23 +265,22 @@ def create_router(index, profile=None) -> APIRouter:
                                       'code': 'revision_conflict'}) from exc
         except (AdjustmentError, ValueError) as exc:
             raise HTTPException(422, {'error': str(exc)}) from exc
-        return {
-            'revision': info.revision,
-            'activated': info.is_current,
-            'quality_ok': info.quality_ok,
-            'offsets_ns': info.offsets_ns,
-            'quality': info.quality,
-        }
+        return info.rebuild_result()
 
     @router.post('/sessions/{name}/alignment/revisions/{revision}/activate')
-    def activate(name: str, revision: int):
+    def activate(name: str, revision: int, body: ActivationIn | None = None):
         adjuster = adjuster_for(name)
+        body = body or ActivationIn()
         try:
-            info = adjuster.activate(revision)
-        except RevisionError as exc:
+            info = adjuster.activate(revision, force=body.force, force_reason=body.force_reason,
+                                     operator=body.created_by, base_revision=body.base_revision)
+        except RevisionConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (AdjustmentError, RevisionError) as exc:
             raise HTTPException(422, str(exc)) from exc
         return {'revision': info.revision if info else 0,
-                'activated': True, 'quality_ok': info.quality_ok if info else True}
+                'activated': True, 'quality_ok': info.quality_ok if info else True,
+                'forced': info.forced if info else False}
 
     @router.delete('/sessions/{name}/alignment/revisions/{revision}')
     def delete_failed(name: str, revision: int):

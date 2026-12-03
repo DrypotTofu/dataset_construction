@@ -8,13 +8,14 @@ from infrastructure.persistence.annotations import AnnotationConflict
 from domain.vocabulary import VocabularyError
 from application.export.validation import InvalidDataError
 from domain.annotations import AnnotationError
+from domain.adjustments import AdjustmentError
 from application.episode.builder import EpisodeBuildError
 from infrastructure.version import detect_code_version
 from application.jobs.execution import JobCancelled
 from infrastructure.persistence.input_snapshot import operation_key
 from infrastructure.process.job_execution import run_operation
 from application.export.workbench import WorkbenchConflict
-from interfaces.cli.alignment import _add_adjust_args, cmd_adjust
+from interfaces.cli.alignment import _add_adjust_args, _add_force_args, cmd_adjust
 from interfaces.cli.annotation import _add_annotate_args, cmd_annotate
 from interfaces.cli.export import cmd_generate, cmd_quality
 from interfaces.cli.session import _add_profile, _job_params, _profile, _session, cmd_manifest
@@ -39,7 +40,10 @@ def build_parser() -> argparse.ArgumentParser:
                          help='sample_id=target_ns (residual-drift check)')
     apply_p = adjust_sub.add_parser('apply')
     _add_adjust_args(apply_p)
+    _add_force_args(apply_p)
     apply_p.add_argument('--no-activate', action='store_true')
+    apply_p.add_argument('--fail-on-quality', action='store_true',
+                         help='return exit code 3 when a completed rebuild fails its quality gate')
     revisions = adjust_sub.add_parser('revisions')
     _add_profile(revisions)
     compare = adjust_sub.add_parser('compare')
@@ -50,6 +54,9 @@ def build_parser() -> argparse.ArgumentParser:
         revision = adjust_sub.add_parser(name)
         _add_profile(revision)
         revision.add_argument('--revision', type=int, required=True)
+        if name == 'activate':
+            _add_force_args(revision)
+            revision.add_argument('--operator', default='')
     for name in ('undo', 'redo'):
         p = adjust_sub.add_parser(name)
         _add_profile(p)
@@ -98,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     except (RevisionConflict, AnnotationConflict, WorkbenchConflict) as exc:
         print(f'conflict: {exc}', file=sys.stderr)
         return 4
-    except (RevisionError, EpisodeBuildError, InvalidDataError, AnnotationError, VocabularyError,
+    except (RevisionError, AdjustmentError, EpisodeBuildError, InvalidDataError, AnnotationError, VocabularyError,
             FileNotFoundError, FileExistsError) as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2

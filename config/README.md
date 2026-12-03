@@ -12,4 +12,6 @@
 
 采集时用 `--config` 选择 YAML，用 `--name` 临时覆盖会话名称。未设置采集输出目录时，默认使用 `data/sessions/`。生产 YAML 中保留现场显式路径。
 
-处理与导出从内置默认参数开始，依次叠加会话已有的处理覆盖项、选择的处理文件和显式参数。各流程的选项见 `datacollection <命令> --help`，硬件字段见 [采集指南](../docs/guides/acquisition.md)。
+工作台和统一 CLI 从内置默认参数与 `processing/alignment_default.json` 读取处理配置。显式提供的处理文件覆盖默认参数，会话的采集配置继续决定该会话的对齐帧率、匹配阈值和动作窗口。各流程的选项见 `datacollection <命令> --help`，硬件字段见 [采集指南](../docs/guides/acquisition.md)。
+
+人工对齐的预览和重建都检查整段会话。两个阶段使用 `alignment.manual.min_robot_coverage` 检查机器人状态覆盖率，默认要求 99%。相机阶段按 `stage_gates.camera.max_anchor_coverage_drop` 检查内窥镜参考流的覆盖率下降，腕机覆盖率单独记录在质量报告中。机器人阶段保留整段有效覆盖率门禁，`stage_gates.robot.max_coverage_drop` 为 `null` 时使用原有 `manual.max_coverage_drop`。

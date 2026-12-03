@@ -1,6 +1,7 @@
 """Run a CLI operation with disk-backed status, cancellation and publication."""
 from __future__ import annotations
 
+import json
 import os
 import threading
 from contextlib import contextmanager
@@ -16,6 +17,8 @@ from infrastructure.persistence.jobs import JobStore
 JOB_ROOT_ENV = 'datacollection_JOB_ROOT'
 JOB_LOG_DIR_ENV = 'DATACOLLECTION_JOB_LOG_DIR'
 JOB_ID_ENV = 'datacollection_JOB_ID'
+JOB_PROFILE_ENV = 'DATACOLLECTION_JOB_PROFILE'
+QUALITY_GATE_EXIT_CODE = 3
 
 
 @dataclass(frozen=True)
@@ -33,9 +36,12 @@ class FileJobExecution:
         self._running_job()
 
     def report_progress(self, stage: str, percent: int) -> None:
+        self.report_result({'stage': stage, 'progress': percent})
+
+    def report_result(self, fields: dict) -> None:
         with file_lock(self.store.jobs_dir / 'index'):
             latest = self._running_job()
-            latest.result = {**(latest.result or {}), 'stage': stage, 'progress': percent}
+            latest.result = {**(latest.result or {}), **fields}
             self.store.save(latest)
 
     @contextmanager
@@ -46,6 +52,19 @@ class FileJobExecution:
             latest = self._running_job()
             latest.result = {**(latest.result or {}), 'published': True}
             self.store.save(latest)
+
+
+def finish_operation(store: JobStore, job: Job, status: int) -> None:
+    result = {**(job.result or {}), 'exit_code': status}
+    if job.cancel_requested:
+        store.cancel(job)
+    elif status == 0 or (status == QUALITY_GATE_EXIT_CODE and job.kind == 'adjust-apply'):
+        if status == QUALITY_GATE_EXIT_CODE:
+            result['quality_ok'] = False
+        store.finish(job, result=result)
+    else:
+        job.result = result
+        store.fail(job, f'process returned {status}')
 
 
 def run_operation(session: Path, kind: str, params: dict, *, key: str | None,
@@ -68,6 +87,9 @@ def run_operation(session: Path, kind: str, params: dict, *, key: str | None,
     job, created = store.create(kind, session=str(session), params=params,
                                 idempotency_key=key, config_hash=config_hash)
     if not created:
+        if job.status == SUCCEEDED and kind == 'adjust-apply' and 'revision' in (job.result or {}):
+            print(json.dumps(job.result, ensure_ascii=False, indent=2))
+            return job.result['exit_code']
         print(f'job {job.id}: {job.status}')
         return 0 if job.status == SUCCEEDED else 4
     job = store.start(job)
@@ -105,9 +127,6 @@ def run_operation(session: Path, kind: str, params: dict, *, key: str | None,
     with file_lock(store.jobs_dir / 'index'):
         latest = store.get(job.id)
         if latest is not None and latest.active:
-            if status == 0:
-                store.finish(latest, result={**(latest.result or {}), 'exit_code': status})
-            else:
-                store.fail(latest, f'process returned {status}')
+            finish_operation(store, latest, status)
     store.append_log(job.id, f'Exit code {status}')
     return status

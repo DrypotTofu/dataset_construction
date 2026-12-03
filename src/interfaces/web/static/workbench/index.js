@@ -371,10 +371,13 @@
     current.stream = alignmentStreams(current)[0]?.id;
     current.unlock = false;
     resetOffset(current);
+    message('');
     render();
   }
 
   function resetOffset(current) {
+    clearTimeout(current.previewTimer);
+    current.previewTimer = null;
     current.offsetDirty = false;
     current.delta = 0;
     current.preview = null;
@@ -393,12 +396,15 @@
   }
 
   function setOffset(current, delta, updateField) {
+    clearTimeout(current.previewTimer);
+    current.previewTimer = null;
     current.delta = normaliseOffset(delta);
     current.offsetDirty = current.delta !== 0;
     current.preview = current.comparison = null;
     current.previewSeq += 1;
     app.setAlignmentPreview(null);
     if (updateField) current.offsetInput.value = formatOffset(current.delta);
+    message('');
     paintOffset(current);
     updateNavigation();
   }
@@ -414,8 +420,11 @@
     const text = delta ? `${target} ${direction} ${Math.abs(delta).toFixed(3)} ms` : direction;
     current.offsetText.textContent = text;
     current.offsetText.title = text;
-    current.apply.disabled =
-      !current.preview || !!current.pendingWrite || busy(current, 'alignment-auto', 'adjust-apply');
+    const locked = !!current.pendingWrite || busy(current, 'alignment-auto', 'adjust-apply');
+    if (current.apply) current.apply.disabled = !current.preview || locked;
+    if (current.discardOffset) current.discardOffset.disabled = !current.offsetDirty || locked;
+    if (current.reviewAlignment) current.reviewAlignment.disabled =
+      locked || current.offsetDirty || !current.alignment.gate_ok || current.alignment.reviewed;
   }
 
   function previewPlan(current, payload) {
@@ -435,16 +444,58 @@
     };
   }
 
+  function gateSummary(gate) {
+    if (!gate) return '';
+    const percent = (value) => (100 * value).toFixed(1) + '%';
+    const details = [];
+    if (gate.failures?.includes('robot_coverage') && Number.isFinite(gate.pose_coverage)) {
+      details.push(`机器人覆盖率 ${percent(gate.pose_coverage)}（要求 ${percent(gate.min_robot_coverage)}）`);
+    }
+    if (Number.isFinite(gate.coverage)) {
+      const label = gate.stage === 'camera' ? '内窥镜主视角覆盖率' : '覆盖率';
+      const baseline = Number.isFinite(gate.base_coverage)
+        ? `（基线 ${percent(gate.base_coverage)}，允许下降 ${percent(gate.max_coverage_drop)}）`
+        : '';
+      details.push(label + ' ' + percent(gate.coverage) + baseline);
+    }
+    return details.join('，');
+  }
+
+  function requestForceReason(warning) {
+    return prompt(warning + '\n请输入强制激活的理由。', '')?.trim();
+  }
+
+  async function forceActivate(current, revision) {
+    if (current.pendingWrite || busy(current, 'alignment-auto', 'adjust-apply')) return;
+    const reason = requestForceReason(`版本 ${revision} 未通过覆盖率门禁。激活后会保留质量未达标标记。`);
+    if (!reason) return;
+    current.pendingWrite = true;
+    try {
+      await request(current, `/alignment/revisions/${revision}/activate`, {
+        force: true,
+        force_reason: reason,
+        base_revision: current.alignment.revision,
+      }, 'POST');
+      if (!alive(current)) return;
+      resetOffset(current);
+      await refreshAlignment(current);
+    } finally {
+      current.pendingWrite = false;
+      if (alive(current)) render();
+    }
+  }
+
   async function previewOffset(current) {
     if (!current.offsetDirty || !Number.isFinite(current.delta)) return;
     const sequence = ++current.previewSeq;
     const at = state.row;
     const isCurrent = () => alive(current) && sequence === current.previewSeq;
+    message('正在生成对齐预览，请稍候…');
     const grid = await request(current, '/alignment/row/' + at);
     if (!isCurrent()) return;
     const cameraStage = current.alignmentStage === 'camera';
     const stream = activeStream(current);
-    const match = grid.frame.streams[stream.id];
+    const match = grid.frame.streams[stream?.id];
     const reference = cameraStage ? grid.frame.streams[current.alignment.anchor_stream_id] : match;
     if (!match?.sample_id || !match.aligned_timestamp_ns || !reference?.aligned_timestamp_ns) {
       throw new Error('此参考帧没有匹配视频，请换一帧');
@@ -466,20 +517,31 @@
     };
     const payload = await request(current, '/alignment/adjustments/preview', draft);
     if (!isCurrent()) return;
+    if (!payload?.window_rows?.length) throw new Error('预览未返回可播放帧，请换一帧重试');
+    const {gate, metrics} = payload.quality || {};
+    const allowed = payload.can_apply === true || (gate && payload.can_force === true);
     current.comparison = payload;
-    current.preview = payload.can_apply ? { ...draft, preview_proof: payload.preview_proof } : null;
+    current.preview = allowed && payload.preview_proof ? { ...draft, preview_proof: payload.preview_proof } : null;
     app.setAlignmentPreview(previewPlan(current, payload));
     message(
-      payload.can_apply
-        ? '调整后预览已载入主视频区，点击播放连续检查；确认无误后应用当前调整'
-        : '预览未通过质量门禁，请调整偏移后重试',
+      current.preview && payload.can_apply
+        ? '调整后预览已载入主视频区。确认无误后可应用当前调整。'
+        : !gate
+          ? '已载入局部预览。当前服务未返回整段质量判定，请重启 Web 服务后重新预览。'
+          : (current.preview ? '整段质量未达标，可修正偏移或填写理由后强制应用。'
+            : '当前预览无法应用，请调整偏移后重新预览。')
+            + ' ' + gateSummary({...gate, pose_coverage: metrics?.pose_coverage}),
     );
     render();
   }
 
   function runPreview(current) {
-    previewOffset(current).catch((error) => {
-      if (alive(current)) message(error.message);
+    clearTimeout(current.previewTimer);
+    current.previewTimer = null;
+    const request = previewOffset(current);
+    const sequence = current.previewSeq;
+    return request.catch((error) => {
+      if (alive(current) && sequence === current.previewSeq) message(error.message);
     });
   }
 
@@ -508,6 +570,13 @@
         `局部有效覆盖率 ${(result.coverage_before * 100).toFixed(1)}% → ${(result.coverage_after * 100).toFixed(1)}%`,
       ),
     );
+    const {gate, metrics} = result.quality || {};
+    if (gate) panel.append(el('p', '整段门禁 · ' + gateSummary({...gate, pose_coverage: metrics?.pose_coverage})));
+    for (const [id, rate] of Object.entries(metrics?.camera_coverage || {})) {
+      const baseline = metrics?.base_camera_coverage?.[id];
+      const before = Number.isFinite(baseline) ? `${(baseline * 100).toFixed(1)}% → ` : '';
+      panel.append(el('p', `${id} · ${before}${(rate * 100).toFixed(1)}%`));
+    }
     const grid = el('div', undefined, 'workbench-preview-grid');
     for (const key of ['before', 'after']) {
       const col = el('div');
@@ -553,6 +622,7 @@
   }
 
   function renderAlignment(current) {
+    current.apply = current.discardOffset = current.reviewAlignment = null;
     const status = current.alignment;
     if (!status) return body.append(el('p', '正在载入对齐状态'));
     const running = busy(current, 'alignment-auto', 'adjust-apply');
@@ -564,7 +634,7 @@
         : !status.gate_ok
           ? '需要处理'
           : current.preview
-            ? '可以应用'
+            ? (current.comparison?.can_apply ? '可以应用' : '可强制应用')
             : current.offsetDirty
               ? '调整中'
               : status.reviewed
@@ -577,7 +647,15 @@
       );
       return;
     }
-    if (!status.gate_ok) body.append(el('p', '对齐版本或质量报告需重新处理', 'workbench-warn'));
+    if (!status.gate_ok) {
+      const mixedVersion = status.quality?.ok && status.quality?.gate?.stage &&
+        typeof status.forced !== 'boolean';
+      const warning = mixedVersion
+        ? '当前 Web 服务使用旧版对齐规则。请关闭旧启动窗口并重新启动，再完成时间对齐。'
+        : status.forced ? '当前版本已强制激活，质量未达标。处理后再提交对齐复核。'
+          : '对齐版本或质量报告需重新处理';
+      body.append(el('p', warning, 'workbench-warn'));
+    }
     for (const warning of status.quality.warnings || [])
       body.append(el('p', warning, 'workbench-warn'));
 
@@ -645,10 +723,23 @@
       type: 'number',
       step: '0.001',
       disabled: running,
-      title: '输入相对当前版本的毫秒偏移，失焦或回车后自动预览',
+      title: '输入相对当前版本的毫秒偏移，停顿后自动预览',
     });
-    offsetInput.oninput = () => setOffset(current, Number(offsetInput.value), false);
-    offsetInput.onchange = () => runPreview(current);
+    offsetInput.oninput = () => {
+      setOffset(current, Number(offsetInput.value), false);
+      if (current.offsetDirty) current.previewTimer = setTimeout(() => {
+        if (alive(current)) runPreview(current);
+      }, 450);
+    };
+    offsetInput.onchange = () => {
+      if (current.previewTimer != null) runPreview(current);
+    };
+    offsetInput.onkeydown = (event) => {
+      if (event.key === 'Enter' && current.previewTimer != null) {
+        event.preventDefault();
+        runPreview(current);
+      }
+    };
     current.offsetInput = offsetInput;
     current.offsetText = el('span', undefined, 'workbench-offset-status');
     body.append(
@@ -688,27 +779,26 @@
         ),
       );
     }
-    current.apply = button('应用当前调整', async () => {
+    const forcePreview = current.comparison?.can_force && !current.comparison.can_apply;
+    current.apply = button(forcePreview ? '强制应用当前调整' : '应用当前调整', async () => {
       const draft = current.preview;
       if (!draft) return;
+      if (forcePreview) {
+        const reason = requestForceReason('整段对齐覆盖下降超过阈值。强制应用后，新版本仍会标记为质量未达标。');
+        if (!reason) return;
+        await job(current, '/alignment/adjustments?background=true', {...draft, force: true, force_reason: reason});
+        return;
+      }
       const linkage = current.alignmentStage === 'camera' ? '，同时应用到两台腕部相机' : '';
       if (!confirm(current.offsetText.textContent + linkage + '。重建并应用这个调整？')) return;
       await job(current, '/alignment/adjustments?background=true', draft);
     });
-    body.append(
-      actions(
-        button(
-          '放弃调整',
-          () => {
-            resetOffset(current);
-            render();
-          },
-          running || !current.offsetDirty,
-        ),
-        current.apply,
-      ),
-    );
-    paintOffset(current);
+    current.discardOffset = button('放弃调整', () => {
+      resetOffset(current);
+      message('');
+      render();
+    });
+    body.append(actions(current.discardOffset, current.apply));
     if (current.comparison) {
       const details = el('details');
       details.append(el('summary', '查看前后对比与详细指标'), comparison(current));
@@ -720,8 +810,9 @@
       [
         ['0', '自动版本'],
         ...revisions
-          .filter((item) => item.quality_ok)
-          .map((item) => [String(item.revision), '版本 ' + item.revision]),
+          .filter((item) => item.quality_ok || item.forced || item.can_force)
+          .map((item) => [String(item.revision), '版本 ' + item.revision
+            + (item.quality_ok ? '' : item.forced ? '（已强制激活过）' : '（质量未达标）')]),
       ],
       String(status.revision),
       null,
@@ -733,6 +824,14 @@
       if (!alive(current)) return;
       resetOffset(current);
       await refreshAlignment(current);
+    }
+    async function activateSelected() {
+      const item = revisions.find((entry) => String(entry.revision) === version.value);
+      if (item?.can_force && !item.quality_ok && !item.forced) {
+        await forceActivate(current, item.revision);
+        return;
+      }
+      await switchVersion('revisions/' + version.value + '/activate');
     }
     const advanced = el('details');
     advanced.append(
@@ -753,7 +852,7 @@
         label('对齐版本', version),
         button(
           '切换版本',
-          () => switchVersion('revisions/' + version.value + '/activate'),
+          activateSelected,
           running,
         ),
         button('撤销', () => switchVersion('undo'), running || !status.revision),
@@ -802,7 +901,7 @@
         if (alive(current)) render();
       }
     };
-    const blocked = running || !status.gate_ok || current.offsetDirty;
+    if (!cameraStage) current.reviewAlignment = button('完成时间对齐', review);
     body.append(
       metrics,
       actions(
@@ -810,11 +909,12 @@
           ? button(
               '进入第二步：四路图像 — 机器人状态',
               () => changeAlignmentStage(current, 'robot'),
-              blocked,
+              running || current.offsetDirty,
             )
-          : button('完成时间对齐', review, blocked || status.reviewed),
+          : current.reviewAlignment,
       ),
     );
+    paintOffset(current);
   }
 
   async function jumpChange(current, direction) {
@@ -1188,7 +1288,17 @@
       app.jobs.get(current.lastJob) ||
       app.jobs.activeFor(current.session).find((item) => managedJobs.includes(item.kind));
     if (!entry) return;
-    const status =
+    const result = entry.alignment;
+    const blocked = entry.status === 'done' && result?.qualityOk === false;
+    const active = result?.revision != null && result.revision === current.alignment?.revision;
+    const status = blocked
+      ? [
+          '重建完成，质量未达标',
+          gateSummary(result.summary),
+          result.revision == null ? '' : `版本 ${result.revision} ${active
+            ? '已强制激活' : result.activated ? '已切离' : '未激活'}`,
+        ].filter(Boolean).join(' · ')
+      :
       entry.status === 'done'
         ? '已完成'
         : entry.terminal
@@ -1219,6 +1329,9 @@
           () => app.jobs.cancel(entry.id),
           entry.terminal || entry.cancelRequested,
         ),
+        ...(blocked && result.canForce && !result.activated && !active
+          ? [button('仍要激活', () => forceActivate(current, result.revision),
+            current.pendingWrite || busy(current, 'alignment-auto', 'adjust-apply'))] : []),
       ),
       details,
     );
@@ -1252,7 +1365,11 @@
     if (!terminal) return renderJob(current);
     (async () => {
       if (entry.status === 'done') {
-        if (['adjust-apply', 'alignment-auto'].includes(entry.kind)) {
+        if (entry.kind === 'adjust-apply' && entry.alignment && !entry.alignment.activated) {
+          await loadAlignment(current, true);
+          if (alive(current)) message(entry.alignment.qualityOk
+            ? '重建完成，当前版本保持不变' : '重建完成，质量未达标，新版本未激活');
+        } else if (['adjust-apply', 'alignment-auto'].includes(entry.kind)) {
           resetOffset(current);
           await refreshAlignment(current);
         } else if (entry.kind === 'episode-quality') {

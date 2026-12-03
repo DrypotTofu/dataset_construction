@@ -99,7 +99,7 @@ def create_router(index, profile=None) -> APIRouter:
                 'alignment-auto', '自动对齐',
                 ['interfaces.cli', 'adjust', 'auto', '--session', str(workbench.session)],
                 data_root=index.root, session=workbench.session,
-                idempotency_key=key, reuse_succeeded=False)
+                idempotency_key=key, reuse_succeeded=False, profile=workbench.adjuster.profile.data)
 
     @router.post('/alignment')
     def review(name: str, body: AlignmentReview):
@@ -152,7 +152,7 @@ def create_router(index, profile=None) -> APIRouter:
             return _pipeline.start(
                 'episode-quality', '检查 Episode',
                 ['interfaces.cli', 'dataset', 'check', '--session', str(workbench.session)],
-                data_root=index.root, session=workbench.session)
+                data_root=index.root, session=workbench.session, profile=workbench.adjuster.profile.data)
 
     @router.post('/quality/decision')
     def decide(name: str, body: QualityDecision):
@@ -191,7 +191,8 @@ def create_router(index, profile=None) -> APIRouter:
                                sorted(set(body.episodes))])
             return _pipeline.start('dataset-generate', '生成数据集', argv, data_root=index.root,
                                    session=workbench.session, config_hash=workbench.adjuster.config_hash,
-                                   idempotency_key=key, reuse_succeeded=False)
+                                   idempotency_key=key, reuse_succeeded=False,
+                                   profile=workbench.adjuster.profile.data)
 
     @router.get('/jobs')
     def jobs(name: str):

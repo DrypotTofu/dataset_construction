@@ -4,9 +4,11 @@ from __future__ import annotations
 import argparse
 import json
 from application.alignment.adjuster import AlignmentAdjuster
+from domain.adjustments import DEFAULT_ADJUSTMENT_REASON
 from infrastructure.persistence.alignment_revisions import RevisionConflict
 from domain.timeline import NS_PER_MS, ms_to_ns
-from application.jobs.execution import publish_job_output
+from application.jobs.execution import publish_job_output, report_job_result
+from infrastructure.process.job_execution import QUALITY_GATE_EXIT_CODE
 from interfaces.cli.session import _add_profile, _adjuster
 
 
@@ -60,7 +62,8 @@ def cmd_adjust(args) -> int:
                          ensure_ascii=False, indent=2))
         return 0
     if args.action == 'activate':
-        info = adjuster.activate(args.revision)
+        info = adjuster.activate(args.revision, force=args.force, force_reason=args.force_reason,
+                                 operator=args.operator)
         print(f'activated revision {info.revision if info else 0}')
         return 0
     if args.action == 'delete-failed':
@@ -93,16 +96,12 @@ def cmd_adjust(args) -> int:
         print(json.dumps(preview.to_dict(), ensure_ascii=False, indent=2))
         return 0
 
-    info = adjuster.rebuild(adjustment, activate=not args.no_activate)
-    payload = {
-        'revision': info.revision,
-        'activated': info.is_current,
-        'quality_ok': info.quality_ok,
-        'offsets_ns': info.offsets_ns,
-        'quality': info.quality,
-    }
+    info = adjuster.rebuild(adjustment, activate=not args.no_activate,
+                            force=args.force, force_reason=args.force_reason)
+    payload = info.rebuild_result()
+    report_job_result(payload)
     print(json.dumps(payload, ensure_ascii=False, indent=2))
-    return 0 if info.quality_ok else 3
+    return QUALITY_GATE_EXIT_CODE if args.fail_on_quality and not info.quality_ok else 0
 
 
 def _add_adjust_args(parser: argparse.ArgumentParser) -> None:
@@ -124,5 +123,10 @@ def _add_adjust_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--delta-ms', default=None)
     parser.add_argument('--base-revision', type=int, default=None)
     parser.add_argument('--allow-individual-stereo', action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument('--reason', default='manual visual synchronization')
+    parser.add_argument('--reason', default=DEFAULT_ADJUSTMENT_REASON)
     parser.add_argument('--operator', default='')
+
+
+def _add_force_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('--force', action='store_true', help='override a coverage-drop gate')
+    parser.add_argument('--force-reason', default='', help='record why the override is needed')

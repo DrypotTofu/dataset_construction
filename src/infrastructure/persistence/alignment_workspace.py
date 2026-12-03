@@ -7,7 +7,7 @@ from application.alignment.adjuster import AlignmentAdjuster
 from infrastructure.persistence.input_snapshot import input_snapshot
 from domain.adjustments import AdjustmentError
 from domain.session import SessionManifest
-from infrastructure.config.profiles import EffectiveProfile, build_effective_profile
+from infrastructure.config.profiles import EffectiveProfile, build_effective_profile, default_processing_profile
 from infrastructure.persistence.alignment_inputs import build_alignment, load_camera_track
 from infrastructure.persistence.alignment_revisions import RevisionStore, _write_csv_atomic
 from infrastructure.persistence.atomic_io import atomic_write_json, file_lock, sha256_file
@@ -84,7 +84,7 @@ def create_alignment_adjuster(session_dir: str | Path, *, manifest: SessionManif
     if not session.is_dir():
         raise AdjustmentError(f'session directory not found: {session}')
     manifest = manifest or build_session_manifest(session)
-    profile = profile or build_effective_profile()
+    profile = profile or default_processing_profile()
     if processing := manifest.notes.get('capture_processing'):
         alignment = {key: processing[name] for name, key in
                      (('alignment_fps', 'target_fps'), ('max_match_gap_ms', 'max_match_gap_ms'))

@@ -1,0 +1,258 @@
+schema_version: 2
+vocabulary_id: interrupted_suture_surgeons_square_knot
+version: 1.0.0
+status: finalized
+last_updated: "2026-12-02"
+owner: "Task and annotation owners"
+language: en
+allow_custom_instruction: false
+tasks:
+  - id: interrupted_suture_with_surgeons_and_square_knots
+    label_zh: "单次间断缝合（外科结+方结）"
+    label_en: "Interrupted Suture with Surgeon’s Knot and Square Knot"
+    instructions:
+      - id: complete_task
+        text: "Perform an interrupted suture on the tissue phantom and secure it with a surgeon’s knot followed by a square knot."
+        text_zh: "在缝合模具上完成一次间断缝合，并依次使用外科结和方结固定缝线。"
+    description_zh: "在缝合模具上完成一次间断缝合，先打一个双绕外科结，再打一个由两个方向相反的单结组成的方结，使缝线可靠固定、各结平伏，且模具无明显过度变形。"
+    description_en: "Perform an interrupted suture on the tissue phantom. Secure the suture with a double-wrap surgeon’s knot, followed by a square knot consisting of two opposing single throws. Ensure that the suture is secure and all knots lie flat without excessive tissue distortion."
+    initial_conditions_zh: "将模具缝合区横置在内窥镜视野中央，缝针按针尖由左向右的方向摆放；缝线不缠绕，缝针、缝线及两件主动操作器械尽可能处于视野内。"
+    initial_conditions_en: "Position the suturing area of the tissue phantom horizontally in the center of the endoscopic view, with the needle tip oriented from left to right. Keep the suture untangled and the needle, suture, and both active instruments within the field of view whenever possible."
+    subtasks:
+      - id: grasp_needle_right
+        label_zh: "右手抓针"
+        label_en: "Right-Hand Needle Grasp"
+        instructions:
+          - id: default
+            text: "Grasp the swage-end half of the needle with the right needle driver."
+            text_zh: "用右手针持夹住缝针的针尾侧半段。"
+        description_zh: "用右手针持夹持缝针的针尾侧半段，使缝针稳定受控。"
+        description_en: "Grasp the swage-end half of the needle with the right needle driver to secure the needle."
+        start_boundary_zh: "右手针持开始以抓针为目的接近缝针。"
+        start_boundary_en: "The right needle driver begins approaching the needle with the intent to grasp it."
+        end_boundary_zh: "右手针持钳口闭合，缝针被稳定夹持。"
+        end_boundary_en: "The jaws of the right needle driver are closed and the needle is securely grasped."
+
+      - id: transfer_needle_to_left
+        label_zh: "左手接针"
+        label_en: "Needle Transfer to Left Instrument"
+        instructions:
+          - id: default
+            text: "Transfer the needle to the left instrument."
+            text_zh: "将缝针交接至左手器械。"
+        description_zh: "右手针持将针尖转向图像上方，左手器械夹持缝针的针尖侧半段，随后右手针持松开，完成缝针交接。"
+        description_en: "Rotate the needle tip upward with the right needle driver. Grasp the tip-end half of the needle with the left instrument, and then release the right needle driver to complete the handoff."
+        start_boundary_zh: "右手针持开始调整针尖方向，为左手接针做准备。"
+        start_boundary_en: "The right needle driver begins adjusting the needle tip orientation in preparation for the transfer to the left instrument."
+        end_boundary_zh: "左手器械稳定夹针，右手针持已经松开。"
+        end_boundary_en: "The left instrument securely holds the needle and the right needle driver has released it."
+
+      - id: adjust_needle_orientation
+        label_zh: "调针"
+        label_en: "Needle Orientation Adjustment"
+        instructions:
+          - id: default
+            text: "Regrasp the needle and adjust it to the required orientation for needle driving."
+            text_zh: "重新夹针并调整至进针所需的持针姿态。"
+        description_zh: "左手器械稳定持针并将针尾朝向图像上方，右手针持在缝针弯直交界处重新夹针，将缝针与右手针持钳口的夹角调整至约75°，随后左手器械松开。"
+        description_en: "With the left instrument stabilizing the needle and the needle swage oriented toward the top of the image, regrasp the needle at the curved-straight junction with the right needle driver. Adjust the needle to approximately 75° relative to the jaws of the right needle driver, and then release the left instrument."
+        start_boundary_zh: "左手持针后，开始调整针尾方向或右手开始重新夹针。"
+        start_boundary_en: "After the left instrument grasps the needle, adjustment of the swage orientation begins or the right needle driver begins regrasping the needle."
+        end_boundary_zh: "右手针持在目标位置稳定夹针，针尾方向及夹角基本到位，左手已经松开。"
+        end_boundary_en: "The right needle driver securely grasps the needle at the target position, the swage orientation and gripping angle are approximately correct, and the left instrument has released the needle."
+
+      - id: position_needle_at_entry
+        label_zh: "到位"
+        label_en: "Needle Positioning at Entry Point"
+        instructions:
+          - id: default
+            text: "Position the needle tip at the target entry point."
+            text_zh: "将针尖对准目标进针点。"
+        description_zh: "右手持针移动至目标进针点，左手器械辅助暴露进针区域，使针尖对准目标位置并垂直接近模具表面。"
+        description_en: "Move the needle to the target entry point with the right needle driver while the left instrument exposes the entry site. Position the needle tip perpendicular to the tissue surface at the target entry point."
+        start_boundary_zh: "调针完成后，右手开始将缝针移向缝合位置。"
+        start_boundary_en: "After needle orientation adjustment, the right needle driver begins moving the needle toward the suturing site."
+        end_boundary_zh: "针尖到达目标进针点并接近或接触模具表面，但尚未开始穿入。"
+        end_boundary_en: "The needle tip reaches the target entry point and approaches or contacts the tissue surface without beginning to penetrate it."
+
+      - id: drive_needle_through_tissue
+        label_zh: "进针"
+        label_en: "Needle Driving Through Tissue"
+        instructions:
+          - id: default
+            text: "Drive the needle through the tissue until enough of it is exposed for the left instrument to grasp."
+            text_zh: "进针并旋转，直至露出的针体可供左手器械夹持。"
+        description_zh: "右手针持从目标进针点垂直进入模具，沿缝针弧度旋转推进，直至针尖从目标出针点露出，且露出部分足以供左手器械稳定夹持。"
+        description_en: "Insert the needle perpendicularly at the target entry point and advance it along its curvature with a rotating motion of the right needle driver until the needle tip emerges at the target exit point and enough of the needle is exposed for a secure left-instrument grasp."
+        start_boundary_zh: "针尖开始穿入模具。"
+        start_boundary_en: "The needle tip begins to penetrate the tissue phantom."
+        end_boundary_zh: "针尖及足够长度的针体已经露出，可以进行左手接针；此时不要求整根缝针穿出。"
+        end_boundary_en: "The needle tip and enough of the needle body are exposed for transfer to the left instrument; the entire needle does not need to have passed through at this point."
+
+      - id: extract_needle
+        label_zh: "出针"
+        label_en: "Needle Extraction"
+        instructions:
+          - id: default
+            text: "Extract the entire needle with the left instrument."
+            text_zh: "用左手器械将缝针完全取出。"
+        description_zh: "左手器械夹住已经露出的针体，沿缝针弧度旋转拔针，右手针持配合松开，直至整根缝针完全离开模具并由左手稳定持有。"
+        description_en: "Grasp the exposed needle with the left instrument and rotate it out along its curvature while releasing the right needle driver, until the entire needle has cleared the tissue and is securely held by the left instrument."
+        start_boundary_zh: "左手器械开始夹持露出的针体。"
+        start_boundary_en: "The left instrument begins grasping the exposed needle body."
+        end_boundary_zh: "整根缝针完全离开模具，针尾也已穿出，左手稳定持针。"
+        end_boundary_en: "The entire needle, including its swage end, has cleared the tissue phantom and is securely held by the left instrument."
+
+      - id: pull_suture_through
+        label_zh: "拉线"
+        label_en: "Suture Pull-Through"
+        instructions:
+          - id: default
+            text: "Pull the suture through until only the white section remains visible near the tail."
+            text_zh: "拉动缝线，直至线尾侧只可见白色部分。"
+        description_zh: "右手器械置于缝线下方辅助垫线，左手持针向外拉动缝线，以缝线末端的白色部分作为视觉参照，直至线尾侧只可见白色部分，随后停止拉线以保留预定长度的短线尾，操作中避免缝线与缝针发生缠绕。"
+        description_en: "Support the suture from below with the right instrument and pull the needle outward with the left instrument. Using the white section at the end of the suture as a visual reference, continue pulling until only the white section remains visible near the suture tail. Then stop pulling to preserve the predefined length of the short tail, taking care not to tangle the needle or suture."
+        start_boundary_zh: "缝针完全出针后，左手开始以拉出缝线为目的移动缝针。"
+        start_boundary_en: "After the needle has been completely extracted, the left instrument begins moving the needle to pull the suture through."
+        end_boundary_zh: "出针点保留所需短线尾（只有白色部分可见），长线段已经拉出，双手尚未开始成环。"
+        end_boundary_en: "The desired short tail remains at the exit site with only its white section visible, the long strand has been pulled through, and loop formation has not yet begun."
+
+      - id: prepare_surgeons_knot
+        label_zh: "外科结预备"
+        label_en: "Surgeon’s Knot Preparation"
+        instructions:
+          - id: default
+            text: "Grasp the two ends of the white section in the middle of the suture and form a stable loop."
+            text_zh: "夹持缝线中间白色部分的两端并形成稳定线环。"
+        description_zh: "双手器械分别夹持缝线中间白色部分的两端，将两件器械末端相向移动并形成稳定线环，使左手器械位于线环外侧、右手针持位于线环内侧，为外科结双绕做准备。"
+        description_en: "Grasp the two ends of the white section in the middle of the suture with the two instruments. Bring the instrument tips toward each other to form a stable loop, with the left instrument outside the loop and the right needle driver inside it, in preparation for the double wrap of the surgeon’s knot."
+        start_boundary_zh: "拉线结束后，双手开始夹持并调整缝线中间白色部分的两端，为外科结成环做准备。"
+        start_boundary_en: "After suture pull-through, both instruments begin grasping and adjusting the two ends of the white section in the middle of the suture to prepare the loop for the surgeon’s knot."
+        end_boundary_zh: "线环稳定形成，两件器械相对位置到位，可以开始绕线。"
+        end_boundary_en: "A stable loop has formed and the two instruments are correctly positioned relative to each other for wrapping."
+
+      - id: wrap_surgeons_knot
+        label_zh: "外科结双绕"
+        label_en: "Double Wrapping for Surgeon’s Knot"
+        instructions:
+          - id: default
+            text: "Add one more wrap around the jaws of the right needle driver on top of the existing loop, bringing the total to two wraps."
+            text_zh: "在既有线环基础上再绕一圈，使右手针持钳口累计形成两圈绕线。"
+        description_zh: "右手针持进入上一步已形成的线环，该既有线环计为第一圈。左手器械牵引长线段绕右手针持钳口再完整环绕一圈，使钳口累计形成两圈绕线，而不是在本步骤重新环绕两圈。右手针持末端适当向内上方翘起，以保持绕线稳定；完成第二圈后，左手器械保持夹线状态，沿右手器械杆的轴向向上提拉缝线，使线圈逐渐收紧。"
+        description_en: "Insert the right needle driver into the loop formed during the previous preparation step; this existing loop counts as the first wrap. Using the left instrument, add exactly one complete wrap of the long suture strand around the jaws of the right needle driver, bringing the total to two wraps. Do not add two additional wraps. Keep the tip of the right needle driver slightly elevated inward and upward to maintain stable wraps. After completing the second wrap, keep the suture grasped with the left instrument and pull it upward along the longitudinal axis of the right instrument shaft to gradually tighten the loop."
+        start_boundary_zh: "右手针持开始进入线环，或左手开始牵引长线段进行绕线。"
+        start_boundary_en: "The right needle driver begins entering the loop, or the left instrument begins pulling the long suture strand to wrap it."
+        end_boundary_zh: "长线段在右手针持钳口形成两个完整环绕。"
+        end_boundary_en: "The long suture strand forms two complete wraps around the jaws of the right needle driver."
+
+      - id: secure_suture_tail
+        label_zh: "夹取短线尾"
+        label_en: "Short-Tail Grasp"
+        instructions:
+          - id: default
+            text: "Grasp the short tail with the right needle driver while maintaining both wraps."
+            text_zh: "用右手针持夹住短线尾，并保持两圈绕线不松脱。"
+        description_zh: "左手配合右手针持移动至线尾位置，右手针持夹住短线尾，同时保持两圈绕线不松脱。"
+        description_en: "Move the left instrument in coordination with the right needle driver toward the suture tail. Grasp the short tail with the right needle driver while keeping the two wraps secure and preventing them from loosening."
+        start_boundary_zh: "两圈绕线完成，双手开始移动至短线尾。"
+        start_boundary_en: "The two wraps are complete and both instruments begin moving toward the short tail."
+        end_boundary_zh: "右手针持稳定夹住短线尾，两圈绕线仍保持在钳口上。"
+        end_boundary_en: "The right needle driver securely grasps the short tail and both wraps remain around its jaws."
+
+      - id: tighten_surgeons_knot
+        label_zh: "收紧外科结"
+        label_en: "Surgeon’s Knot Tightening"
+        instructions:
+          - id: default
+            text: "Tighten the double-wrap surgeon’s knot."
+            text_zh: "收紧双绕外科结。"
+        description_zh: "右手针持将短线尾拉过两圈绕线，双手沿相反方向牵拉缝线，直至双绕外科结平伏贴紧模具、缝线张紧，且模具没有明显过度变形。"
+        description_en: "Pull the short tail through the two wraps with the right needle driver and apply counter-traction to both strands until the surgeon’s knot lies flat against the tissue and the suture is taut, without excessive tissue distortion."
+        start_boundary_zh: "右手夹住短线尾后，开始将线尾拉过绕线。"
+        start_boundary_en: "After the right needle driver grasps the short tail, it begins pulling the tail through the wraps."
+        end_boundary_zh: "外科结已经收紧并稳定贴附，双手尚未开始方结的第一个单结。"
+        end_boundary_en: "The surgeon’s knot is tightened and seated securely, and the first single throw of the square knot has not yet begun."
+
+      - id: wrap_square_knot_first_throw
+        label_zh: "方结第一个单结绕线"
+        label_en: "Wrapping for First Single Throw of Square Knot"
+        instructions:
+          - id: default
+            text: "Using the left instrument, wrap the long suture strand once around the right needle driver to form the loop for the first single throw of the square knot."
+            text_zh: "左手牵引长线段绕右手针持一圈，形成方结第一个单结的线环。"
+        description_zh: "外科结收紧后，左手牵引长线段绕右手针持钳口完整环绕一圈，使缝线在右手针持上形成一个线环，为方结的第一个单结做准备。"
+        description_en: "After tightening the surgeon’s knot, use the left instrument to wrap the long suture strand once completely around the jaws of the right needle driver, forming one loop on the right needle driver in preparation for the first single throw of the square knot."
+        start_boundary_zh: "外科结稳定后，左手开始为方结的第一个单结牵引缝线并进行绕线。"
+        start_boundary_en: "After the surgeon’s knot is stable, the left instrument begins pulling and wrapping the suture for the first single throw of the square knot."
+        end_boundary_zh: "长线段在右手针持钳口上完整环绕一圈，形成方结第一个单结所需的线环，尚未开始夹取短线尾。"
+        end_boundary_en: "The long suture strand forms one complete wrap around the jaws of the right needle driver, creating the loop required for the first single throw; grasping the short tail has not yet begun."
+
+      - id: grasp_square_knot_first_throw_tail
+        label_zh: "方结第一个单结抓线"
+        label_en: "Short-Tail Grasp for First Single Throw of Square Knot"
+        instructions:
+          - id: default
+            text: "Insert the right needle driver into the loop and grasp the short tail."
+            text_zh: "右手针持穿过线环并夹住短线尾。"
+        description_zh: "左手配合右手针持移动至线尾位置，右手针持穿过方结第一个单结的线环并夹住短线尾，同时保持线环不松脱。"
+        description_en: "Move the left instrument in coordination with the right needle driver toward the suture tail. Insert the right needle driver into the loop for the first single throw of the square knot and grasp the short tail without loosening the loop."
+        start_boundary_zh: "方结第一个单结的线环形成后，双手开始移动至短线尾。"
+        start_boundary_en: "After the loop for the first single throw has formed, both instruments begin moving toward the short tail."
+        end_boundary_zh: "右手针持稳定夹住短线尾，方结第一个单结的线环仍保持在钳口上。"
+        end_boundary_en: "The right needle driver securely grasps the short tail and the loop for the first single throw remains around its jaws."
+
+      - id: tighten_square_knot_first_throw
+        label_zh: "收紧方结第一个单结"
+        label_en: "Tightening First Single Throw of Square Knot"
+        instructions:
+          - id: default
+            text: "Pull the right needle driver outward and the left instrument inward in opposite directions to tighten the first single throw of the square knot."
+            text_zh: "右手针持向外、左手器械向内反向牵拉，收紧方结的第一个单结。"
+        description_zh: "右手针持夹住短线尾后向外移动，左手器械向内移动，两件器械沿相反方向牵拉缝线；该收紧方向与外科结收紧时相反，使方结的第一个单结平伏并紧贴外科结。"
+        description_en: "With the right needle driver holding the short tail, move it outward while moving the left instrument inward, applying counter-traction to the suture. This tightening direction is opposite to that used for the surgeon’s knot. Seat the first single throw of the square knot flat against the surgeon’s knot."
+        start_boundary_zh: "右手针持夹住短线尾后，右手开始向外、左手开始向内牵拉缝线。"
+        start_boundary_en: "After the right needle driver grasps the short tail, the right instrument begins pulling outward and the left instrument begins pulling inward."
+        end_boundary_zh: "方结的第一个单结已经收紧，稳定贴合在外科结上。"
+        end_boundary_en: "The first single throw of the square knot is tightened and seated securely against the surgeon’s knot."
+
+      - id: wrap_square_knot_second_throw
+        label_zh: "方结第二个单结绕线"
+        label_en: "Wrapping for Second Single Throw of Square Knot"
+        instructions:
+          - id: default
+            text: "Using the left instrument, wrap the long suture strand once around the right needle driver in the opposite direction to the first single throw, forming the loop for the second single throw."
+            text_zh: "左手牵引长线段按与第一个单结相反的方向绕右手针持一圈，形成第二个单结的线环。"
+        description_zh: "方结的第一个单结收紧后，左手牵引长线段按与第一个单结相反的方向绕右手针持钳口完整环绕一圈，使缝线在右手针持上形成第二个单结的线环。"
+        description_en: "After tightening the first single throw, use the left instrument to wrap the long suture strand once completely around the jaws of the right needle driver in the opposite direction, forming the loop for the second single throw of the square knot."
+        start_boundary_zh: "方结的第一个单结稳定后，左手开始按相反方向牵引缝线并进行第二次单结绕线。"
+        start_boundary_en: "After the first single throw is stable, the left instrument begins pulling and wrapping the suture in the opposite direction for the second single throw."
+        end_boundary_zh: "长线段按与第一个单结相反的方向在右手针持钳口上完整环绕一圈，形成第二个单结所需的线环，尚未开始夹取短线尾。"
+        end_boundary_en: "The long suture strand forms one complete wrap around the jaws of the right needle driver in the opposite direction to the first single throw, creating the loop required for the second single throw; grasping the short tail has not yet begun."
+
+      - id: grasp_square_knot_second_throw_tail
+        label_zh: "方结第二个单结抓线"
+        label_en: "Short-Tail Grasp for Second Single Throw of Square Knot"
+        instructions:
+          - id: default
+            text: "Insert the right needle driver into the loop for the second single throw and grasp the short tail."
+            text_zh: "右手针持穿过第二个单结的线环并夹住短线尾。"
+        description_zh: "左手配合右手针持移动至线尾位置，右手针持穿过方结第二个单结的线环并夹住短线尾，同时保持线环不松脱。"
+        description_en: "Move the left instrument in coordination with the right needle driver toward the suture tail. Insert the right needle driver into the loop for the second single throw of the square knot and grasp the short tail without loosening the loop."
+        start_boundary_zh: "方结第二个单结的线环形成后，双手开始移动至短线尾。"
+        start_boundary_en: "After the loop for the second single throw has formed, both instruments begin moving toward the short tail."
+        end_boundary_zh: "右手针持稳定夹住短线尾，方结第二个单结的线环仍保持在钳口上。"
+        end_boundary_en: "The right needle driver securely grasps the short tail and the loop for the second single throw remains around its jaws."
+
+      - id: tighten_square_knot_second_throw
+        label_zh: "收紧方结第二个单结"
+        label_en: "Tightening Second Single Throw of Square Knot"
+        instructions:
+          - id: default
+            text: "Pull the right needle driver inward and the left instrument outward in opposite directions to tighten the second single throw of the square knot."
+            text_zh: "右手针持向内、左手器械向外反向牵拉，收紧方结的第二个单结。"
+        description_zh: "右手针持夹住短线尾后向内移动，左手器械向外移动，两件器械沿相反方向牵拉缝线；该收紧方向与外科结收紧时相同，使方结的第二个单结平伏并紧贴第一个单结，完成方结固定。"
+        description_en: "With the right needle driver holding the short tail, move it inward while moving the left instrument outward, applying counter-traction to the suture. This tightening direction is the same as that used for the surgeon’s knot. Seat the second single throw flat against the first to complete the square knot."
+        start_boundary_zh: "右手针持夹住短线尾后，右手开始向内、左手开始向外牵拉缝线。"
+        start_boundary_en: "After the right needle driver grasps the short tail, the right instrument begins pulling inward and the left instrument begins pulling outward."
+        end_boundary_zh: "方结的第二个单结收紧并稳定，两个相反方向的单结共同构成方结，缝线固定完成。"
+        end_boundary_en: "The second single throw is tightened and stable, the two opposing single throws together form the square knot, and the suture is secured."

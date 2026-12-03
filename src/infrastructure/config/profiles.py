@@ -49,6 +49,11 @@ DEFAULTS: dict[str, Any] = {
             'preview_window_s': 2.0,
             'residual_drift_warning_ms': 30.0,
             'max_coverage_drop': 0.1,
+            'min_robot_coverage': 0.99,
+            'stage_gates': {
+                'camera': {'max_anchor_coverage_drop': 0.0},
+                'robot': {'max_coverage_drop': None},
+            },
             'max_stereo_offset_ms': 0.0,
         },
     },
@@ -231,6 +236,12 @@ def validate_profile(data: dict[str, Any], *, strict: bool = True) -> list[str]:
     number(('alignment', 'manual', 'residual_drift_warning_ms'), minimum=0.0)
     number(('alignment', 'manual', 'max_coverage_drop'), minimum=0.0,
            maximum=1.0)
+    number(('alignment', 'manual', 'min_robot_coverage'), minimum=0.0, maximum=1.0)
+    number(('alignment', 'manual', 'stage_gates', 'camera', 'max_anchor_coverage_drop'),
+           minimum=0.0, maximum=1.0)
+    robot_drop = ('alignment', 'manual', 'stage_gates', 'robot', 'max_coverage_drop')
+    if _dig(data, robot_drop) is not None:
+        number(robot_drop, minimum=0.0, maximum=1.0)
     number(('alignment', 'manual', 'max_stereo_offset_ms'), minimum=0.0)
     number(('cleaning', 'auto_static_detection', 'position_threshold_mm'),
            minimum=0.0)
@@ -359,3 +370,10 @@ def build_effective_profile(*layers: dict[str, Any] | str | Path | None,
 def read_json_mapping(path: str | Path) -> dict[str, Any]:
     """Read a JSON/YAML mapping (used for vocabularies and export profiles)."""
     return load_profile(path)
+
+
+def default_processing_profile() -> EffectiveProfile:
+    from infrastructure.runtime_paths import config_path
+
+    path = config_path('processing/alignment_default.json')
+    return build_effective_profile(path if path.is_file() else None)

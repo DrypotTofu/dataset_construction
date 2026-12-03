@@ -2,17 +2,22 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 from pathlib import Path
 from typing import Any
 from infrastructure.persistence.session_reader import SessionReadError, build_session_manifest
 from application.alignment.adjuster import AlignmentAdjuster
 from infrastructure.persistence.alignment_workspace import create_alignment_adjuster
-from infrastructure.config.profiles import ConfigError, build_effective_profile
+from infrastructure.config.profiles import ConfigError, build_effective_profile, default_processing_profile
+from infrastructure.process.job_execution import JOB_ID_ENV, JOB_PROFILE_ENV
 
 
 def _profile(args) -> Any:
     try:
-        return build_effective_profile(getattr(args, 'profile', None))
+        pinned = os.environ.get(JOB_PROFILE_ENV) if os.environ.get(JOB_ID_ENV) else None
+        default = json.loads(pinned) if pinned else default_processing_profile().data
+        return build_effective_profile(default, getattr(args, 'profile', None))
     except ConfigError as exc:
         raise SystemExit(f'config error: {exc}')
 

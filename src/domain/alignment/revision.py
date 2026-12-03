@@ -32,6 +32,7 @@ class RevisionInfo:
     quality: dict[str, Any]
     created_at: str = ''
     is_current: bool = False
+    forced: bool = False
 
     @property
     def offsets_ns(self) -> dict[str, int]:
@@ -42,6 +43,39 @@ class RevisionInfo:
     def quality_ok(self) -> bool:
         return self.quality.get('ok') is True
 
+    @property
+    def can_force(self) -> bool:
+        if self.quality_ok:
+            return False
+        gate = self.quality.get('gate', {})
+        if 'can_force' in gate:
+            return gate['can_force'] is True
+        # Older reports recorded a coverage regression only as a warning.
+        metrics = self.quality.get('metrics', {})
+        return bool(metrics.get('valid_rows', 0)
+                    and metrics.get('coverage', 0) >= gate.get('min_coverage', 0.5)
+                    and any(warning.startswith('coverage dropped from ')
+                            for warning in self.quality.get('warnings', ())))
+
+    def rebuild_result(self) -> dict[str, Any]:
+        gate = self.quality.get('gate', {})
+        return {
+            'revision': self.revision, 'activated': self.is_current,
+            'quality_ok': self.quality_ok, 'forced': self.forced, 'can_force': self.can_force,
+            'quality_summary': {
+                'stage': gate.get('stage'),
+                'metric': gate.get('metric', 'coverage'),
+                'coverage': gate.get('coverage', self.quality.get('metrics', {}).get('coverage')),
+                'base_coverage': gate.get('base_coverage'),
+                'max_coverage_drop': gate.get('max_coverage_drop'),
+                'pose_coverage': self.quality.get('metrics', {}).get('pose_coverage'),
+                'min_robot_coverage': gate.get('min_robot_coverage'),
+                'failures': gate.get('failures', []),
+                'warnings': self.quality.get('warnings', []),
+            },
+            'offsets_ns': self.offsets_ns, 'quality': self.quality,
+        }
+
     def to_dict(self) -> dict[str, Any]:
         return {
             'revision': self.revision,
@@ -49,6 +83,8 @@ class RevisionInfo:
             'created_at': self.created_at,
             'is_current': self.is_current,
             'quality_ok': self.quality_ok,
+            'forced': self.forced,
+            'can_force': self.can_force,
             'offsets_ns': self.offsets_ns,
             'manifest': self.manifest,
             'quality': self.quality,
