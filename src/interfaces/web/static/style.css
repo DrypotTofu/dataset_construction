@@ -53,6 +53,13 @@ button.workbench-interval.locked { background: #303945; cursor: default; }
 .workbench-interval.trim { background: #2f485d; cursor: pointer; }
 .workbench-interval.episode { background: #1d544e; }
 .workbench-interval.segment { background: #4d3d71; cursor: pointer; }
+.workbench-interval.split-marker {
+  background: #295875;
+  min-width: 1.5em;
+  transform: translateX(-50%);
+  z-index: 6;
+  cursor: grab;
+}
 .workbench-interval.exclude { background: repeating-linear-gradient(135deg,#622e37 0px 5px,#51252d 5px 10px); cursor: pointer; }
 .workbench-line.editable button.workbench-interval.segment,
 .workbench-line.editable button.workbench-interval.exclude { cursor: grab; }
@@ -76,6 +83,48 @@ button.workbench-interval.locked { background: #303945; cursor: default; }
   pointer-events: none; z-index: 8; box-shadow: 0 0 4px #65e6ff; }
 .workbench-track-help { margin: 6px 0; color: #aeb9c9; }
 .workbench-snap-status { color: #65e6ff; min-width: 9rem; }
+.workbench-subtask-create { display: inline-grid; gap: 6px; align-items: center;
+  grid-template-columns: auto minmax(0, 1fr); width: min(100%, 23rem); }
+.workbench-subtask-create select { width: 100%; }
+.workbench-subtask-panel {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 25rem), 1fr));
+  gap: 8px; margin: 8px 0;
+}
+.workbench-subtask-ref, .workbench-subtask-edit {
+  box-sizing: border-box; min-width: 0; padding: 8px 10px;
+  border: 1px solid #3a4a5f; border-radius: 4px;
+}
+.workbench-subtask-ref { border-left: 3px solid #4f8cc9; background: #1b2532; }
+.workbench-subtask-ref h3 { margin: 0 0 6px; font-size: inherit; color: #dcecff;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.workbench-subtask-ref dl {
+  display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); gap: 6px 8px; align-content: start;
+  box-sizing: border-box; block-size: 9rem; margin: 0; padding-inline-end: 4px;
+  overflow-y: auto; scrollbar-gutter: stable;
+}
+.workbench-subtask-ref dt { color: #9fc7ee; }
+.workbench-subtask-ref dd { margin: 0; overflow-wrap: anywhere; }
+.workbench-subtask-edit { display: grid; gap: 6px; background: #242a32; }
+.workbench-subtask-edit > label {
+  display: grid; grid-template-columns: 8em minmax(0, 1fr); align-items: center;
+}
+.workbench-subtask-edit > label select, .workbench-demonstration-fields :is(textarea, select) {
+  box-sizing: border-box; width: 100%; min-width: 0;
+}
+.workbench-subtask-edit select { text-overflow: ellipsis; }
+.workbench-subtask-flags, .workbench-subtask-tools, .workbench-subtask-recovery { display: grid; gap: 6px; }
+.workbench-subtask-flags { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.workbench-subtask-flags label { display: flex; align-items: center; gap: 6px; }
+.workbench-subtask-tools { grid-template-columns: repeat(auto-fit, minmax(min(100%, 5.5rem), 1fr)); }
+.workbench-subtask-recovery { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.workbench-subtask-status { margin: 0; color: #aeb9c9; font-variant-numeric: tabular-nums;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#dataset-workbench .workbench-demonstration { padding: 7px 9px; border: 1px solid #3a4250;
+  border-radius: 4px; margin: 8px 0; }
+.workbench-demonstration summary { cursor: pointer; }
+.workbench-demonstration-fields { display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 8px; margin: 8px 0; }
+.workbench-demonstration-fields label { display: grid; gap: 4px; align-content: start; }
 .workbench-quality, .workbench-preview-grid {
   display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 10px;
 }

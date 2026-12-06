@@ -93,33 +93,36 @@ sources:
   image_format: jpg
   writer_threads: 6
   ready_timeout: 20.0
-- type: mvs_camera_process
-  name: wrist.arm_1
-  stream_id: wrist.arm_1
-  role: wrist
-  arm_id: 1
-  source_group: wrist_arm_1
-  ip_address: 169.254.94.1
+# Both wrist cameras are opened by one worker. A single 30 Hz broadcaster
+# schedules GigE Action Commands; image streams keep their original names.
+- type: mvs_action_camera_process
+  name: wrist.action
+  stream_id: wrist.action
   width: 1280
   height: 720
   fps: 30
   timestamp_policy: exposure_end
-  # JPEG 95 keeps four 720p/30 FPS streams within the encoding/disk budget.
+  trigger_fps: 30.0
+  trigger_phase_ns: 15000000
+  action_device_key: 1
+  action_group_key: 1
+  action_group_mask: 1
+  action_broadcast_address: 255.255.255.255
+  # A synchronous ACK wait blocks the 30 Hz broadcaster for about 42 ms on
+  # this rig. Send without waiting; both image streams and their watchdogs
+  # verify that every camera actually received the trigger.
+  action_ack_timeout_ms: 0
   image_format: jpg
   writer_threads: 4
   ready_timeout: 20.0
-- type: mvs_camera_process
-  name: wrist.arm_3
-  stream_id: wrist.arm_3
-  role: wrist
-  arm_id: 3
-  source_group: wrist_arm_3
-  ip_address: 169.254.25.1
-  width: 1280
-  height: 720
-  fps: 30
-  timestamp_policy: exposure_end
-  # JPEG 95 keeps four 720p/30 FPS streams within the encoding/disk budget.
-  image_format: jpg
-  writer_threads: 4
-  ready_timeout: 20.0
+  cameras:
+  - stream_id: wrist.arm_1
+    role: wrist
+    arm_id: 1
+    source_group: wrist_arm_1
+    ip_address: 169.254.94.1
+  - stream_id: wrist.arm_3
+    role: wrist
+    arm_id: 3
+    source_group: wrist_arm_3
+    ip_address: 169.254.25.1

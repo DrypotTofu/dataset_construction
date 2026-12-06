@@ -9,7 +9,8 @@ from domain.alignment.columns import stream_column_key
 from domain.timeline import parse_ns
 
 
-GRID_SEMANTICS = 'fixed-robot-reference-v1'
+GRID_SEMANTICS = 'wrist-exposure-pair-reference-v1'
+SUPPORTED_GRID_SEMANTICS = frozenset((GRID_SEMANTICS,))
 
 
 class RevisionError(ValueError):

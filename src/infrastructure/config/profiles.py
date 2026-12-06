@@ -32,28 +32,17 @@ DEFAULTS: dict[str, Any] = {
     'schema_version': SCHEMA_VERSION,
     'alignment': {
         'reference_stream': 'robot.state',
-        'anchor_stream': 'endoscope.main',
         'target_fps': TARGET_FPS,
         'clock_fit': 'linear',
-        'orientation_interpolation': 'slerp',
-        'discrete_signal_policy': 'nearest',
         'max_match_gap_ms': ALIGN_ERROR_THRESHOLD_MS,
-        'joint_match': True,
-        'allow_extrapolation': False,
         'max_clock_residual_ms': 2.0,
         'min_coverage': 0.5,
         'required_robot_signals': [],
         'manual': {
-            'default_scope': 'stereo_group',
-            'allow_individual_stereo_adjustment': False,
             'preview_window_s': 2.0,
             'residual_drift_warning_ms': 30.0,
             'max_coverage_drop': 0.1,
             'min_robot_coverage': 0.99,
-            'stage_gates': {
-                'camera': {'max_anchor_coverage_drop': 0.0},
-                'robot': {'max_coverage_drop': None},
-            },
             'max_stereo_offset_ms': 0.0,
         },
     },
@@ -94,10 +83,6 @@ DEFAULTS: dict[str, Any] = {
 
 _ENUMS = {
     ('alignment', 'clock_fit'): ('linear', 'none'),
-    ('alignment', 'orientation_interpolation'): ('slerp', 'linear', 'nearest'),
-    ('alignment', 'discrete_signal_policy'): ('nearest',),
-    ('alignment', 'manual', 'default_scope'): ('stream', 'stereo_group',
-                                                'source_group'),
     ('cleaning', 'interval_convention'): ('left_closed_right_open',),
     ('dataset', 'format'): ('lerobot', 'open_h'),
     ('dataset', 'episode_granularity'): ('task', 'subtask'),
@@ -237,11 +222,6 @@ def validate_profile(data: dict[str, Any], *, strict: bool = True) -> list[str]:
     number(('alignment', 'manual', 'max_coverage_drop'), minimum=0.0,
            maximum=1.0)
     number(('alignment', 'manual', 'min_robot_coverage'), minimum=0.0, maximum=1.0)
-    number(('alignment', 'manual', 'stage_gates', 'camera', 'max_anchor_coverage_drop'),
-           minimum=0.0, maximum=1.0)
-    robot_drop = ('alignment', 'manual', 'stage_gates', 'robot', 'max_coverage_drop')
-    if _dig(data, robot_drop) is not None:
-        number(robot_drop, minimum=0.0, maximum=1.0)
     number(('alignment', 'manual', 'max_stereo_offset_ms'), minimum=0.0)
     number(('cleaning', 'auto_static_detection', 'position_threshold_mm'),
            minimum=0.0)
@@ -263,7 +243,7 @@ def validate_profile(data: dict[str, Any], *, strict: bool = True) -> list[str]:
             for size in image_sizes.values())):
         problems.append('dataset.image_sizes must map streams to [height, width]')
 
-    for path in (('alignment', 'reference_stream'), ('alignment', 'anchor_stream'),
+    for path in (('alignment', 'reference_stream'),
                  ('dataset', 'video_codec'), ('dataset', 'format_version')):
         value = _dig(data, path)
         if not isinstance(value, str) or not value.strip():

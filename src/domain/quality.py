@@ -17,6 +17,7 @@ class Flags:
     # alignment / coverage
     OUTSIDE_ROBOT_COVERAGE = 'outside_robot_coverage'
     CAMERA_OUT_OF_RANGE = 'camera_out_of_range'
+    UNPAIRED_CAMERA_FRAME = 'unpaired_camera_frame'
     MATCH_GAP_EXCEEDED = 'match_gap_exceeded'
     NON_MONOTONIC = 'non_monotonic'
     CLOCK_FIT_EXTRAPOLATED = 'clock_fit_extrapolated'
@@ -48,6 +49,7 @@ class Flags:
 SEVERITY: dict[str, str] = {
     Flags.OUTSIDE_ROBOT_COVERAGE: 'error',
     Flags.CAMERA_OUT_OF_RANGE: 'error',
+    Flags.UNPAIRED_CAMERA_FRAME: 'error',
     Flags.MATCH_GAP_EXCEEDED: 'error',
     Flags.NON_MONOTONIC: 'error',
     Flags.CLOCK_FIT_EXTRAPOLATED: 'warning',

@@ -54,8 +54,9 @@ class OpenHExporter(DatasetExporter):
             },
             'observations': observations,
             'actions': actions,
-            'action_chunks': [[_json_values(step) for step in sample.chunk]
-                              for sample in episode.samples],
+            **({'action_chunks': [[_json_values(step) for step in sample.chunk]
+                                  for sample in episode.samples]}
+               if episode.spec.chunk_steps > 1 else {}),
             'provenance': {
                 'session_id': episode.session_id,
                 'parent_session_id': episode.parent_session_id,

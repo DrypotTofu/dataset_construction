@@ -55,6 +55,13 @@ class QualityDecision(BaseModel):
     acknowledge: bool = False
 
 
+class HumanReview(BaseModel):
+    key: str
+    episode_id: str
+    passed: bool
+    reviewer: str = 'operator'
+
+
 class ExportRequest(BaseModel):
     key: str
     episodes: list[str]
@@ -92,7 +99,7 @@ def create_router(index, profile=None) -> APIRouter:
         with index.mutation_lock, context(name) as workbench:
             if _acquisition.running():
                 raise HTTPException(409, '采集期间无法运行自动对齐')
-            if workbench.revision:
+            if workbench.revision and workbench.alignment()["ready"]:
                 raise HTTPException(409, '请先切换至自动对齐版本')
             key = sha256_json(['alignment-auto', str(workbench.session), workbench.alignment_key])
             return _pipeline.start(
@@ -160,6 +167,12 @@ def create_router(index, profile=None) -> APIRouter:
             return workbench.decide(body.episode_id, body.key, body.decision,
                                     body.reviewer.strip() or 'operator', body.reason,
                                     body.stage, body.acknowledge)
+
+    @router.put('/quality/human-review')
+    def human_review(name: str, body: HumanReview):
+        with index.mutation_lock, context(name) as workbench:
+            return workbench.set_human_review(body.episode_id, body.key, body.passed,
+                                              body.reviewer.strip() or 'operator')
 
     @router.get('/export')
     def export_plan(name: str):

@@ -195,7 +195,7 @@ def record(args) -> None:
                                                 key=lambda sample: sample[2] - sample[1]))
                         last_latch = now
                     try:
-                        item = capture.read(args.timestamp_policy)
+                        item = capture.read(args.timestamp_policy, require_exposure_start=True)
                     except ExposureAssociationError as exc:
                         if time.monotonic() - last_image >= 5:
                             raise MVSError(

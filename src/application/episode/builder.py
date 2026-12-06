@@ -13,6 +13,8 @@ Invalid samples are handled by the explicit ``on_invalid`` policy:
 """
 from __future__ import annotations
 
+from bisect import bisect_right
+
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -76,6 +78,16 @@ def _flags(row: dict[str, Any]) -> tuple[str, ...]:
 _key = stream_column_key
 
 
+def _segment_metadata(segment: SegmentAnnotation, interval: TimeRange) -> dict[str, Any]:
+    data = {**segment.to_dict(), **interval.to_dict()}
+    timestamp = segment.recovery_start_ns
+    if timestamp is not None and not interval.start_ns <= timestamp < interval.end_ns:
+        data.pop('recovery_start_ns', None)
+    if interval.end_ns < segment.end_ns:
+        data.pop('outcome', None)
+    return data
+
+
 class EpisodeBuilder:
     """Turn one alignment revision + annotation document into episodes."""
 
@@ -113,6 +125,9 @@ class EpisodeBuilder:
             raise EpisodeBuildError(
                 'annotation document has no session task; export requires it')
         rows = sorted(rows, key=lambda r: int(r['timeline_timestamp_ns']))
+        timestamps = [int(row['timeline_timestamp_ns']) for row in rows]
+        if any(b <= a for a, b in zip(timestamps, timestamps[1:])):
+            raise EpisodeBuildError('alignment timestamps are not strictly increasing')
         step = grid_step_ns or _median_step(rows)
         if self.spec.episode_granularity == 'subtask' and not document.segments:
             raise EpisodeBuildError('subtask granularity requires annotated segments')
@@ -148,21 +163,23 @@ class EpisodeBuilder:
             blocks = (self._valid_blocks(selected, step)
                       if self.spec.on_invalid == 'quarantine' else [selected])
             for block in blocks:
+                last = int(block[-1]['timeline_timestamp_ns'])
+                after = bisect_right(timestamps, last)
+                end_ns = min(interval.end_ns, timestamps[after] if after < len(timestamps) else last + step)
                 try:
                     episode = self._build_one(
                         block, session_id=session_id, document=document,
                         segment=segment,
                         alignment_revision=alignment_revision,
                         reference_timeline_id=reference_timeline_id,
-                        grid_step_ns=step, interval=interval,
+                        end_ns=end_ns,
                         is_complete_task=(segment is None and len(retained) == 1
                                           and len(block) == len(selected)
                                           and not has_middle_cut))
                 except EpisodeBuildError as exc:
                     result.skipped.append({
                         'interval': {'start_ns': int(block[0]['timeline_timestamp_ns']),
-                                     'end_ns': min(int(block[-1]['timeline_timestamp_ns']) + step,
-                                                   interval.end_ns)},
+                                     'end_ns': end_ns},
                         'subtask_id': segment.subtask_id if segment else None,
                         'reason': str(exc)})
                     continue
@@ -188,7 +205,8 @@ class EpisodeBuilder:
                     blocks.append(block)
                     block = []
                 continue
-            if block and int(row['timeline_timestamp_ns']) - int(block[-1]['timeline_timestamp_ns']) > step * 1.5:
+            if (self.spec.chunk_steps > 1 and block
+                    and int(row['timeline_timestamp_ns']) - int(block[-1]['timeline_timestamp_ns']) > step * 1.5):
                 blocks.append(block)
                 block = []
             block.append(row)
@@ -217,8 +235,10 @@ class EpisodeBuilder:
                    segment: SegmentAnnotation | None,
                    alignment_revision: int,
                    reference_timeline_id: str,
-                   grid_step_ns: int, interval: TimeRange, is_complete_task: bool) -> EpisodeIR:
+                   end_ns: int, is_complete_task: bool) -> EpisodeIR:
         policy = self.spec.on_invalid
+        chunk_steps = self.spec.chunk_steps
+        per_frame = chunk_steps == 1
         row_issues = []
         robot_issues = []
         for row in rows:
@@ -229,6 +249,9 @@ class EpisodeBuilder:
             if not _is_valid(row) and not issues:
                 issues.append('invalid_alignment_row')
             row_issues.append((*issues, *fields) if fields or not _is_valid(row) else ())
+        if per_frame:
+            # The terminal row supplies a robot state for the last action.
+            row_issues[-1] = robot_issues[-1]
         invalid_rows = [{'timestamp_ns': int(row['timeline_timestamp_ns']),
                          'fields': list(issues)}
                         for row, issues in zip(rows, row_issues) if issues]
@@ -237,12 +260,11 @@ class EpisodeBuilder:
                 f'{len(invalid_rows)} invalid row(s) in interval '
                 f'(on_invalid=reject): {invalid_rows[:10]}')
 
-        chunk_steps = int(self.spec.chunk_steps)
         if len(rows) < chunk_steps + 1:
             raise EpisodeBuildError(
                 f'only {len(rows)} rows; need {chunk_steps + 1} for '
-                f'{chunk_steps}-step chunks')
-        if document.vocabulary_lock and any(
+                f'{chunk_steps}-step actions')
+        if not per_frame and document.vocabulary_lock and any(
                 abs(int(b['timeline_timestamp_ns']) - int(a['timeline_timestamp_ns'])
                     - NS_PER_S / self.spec.fps) > 1
                 for a, b in zip(rows, rows[1:])):
@@ -286,8 +308,8 @@ class EpisodeBuilder:
         if not samples:
             raise EpisodeBuildError('no sample survived chunk construction')
         start_ns = int(rows[0]['timeline_timestamp_ns'])
-        end_ns = min(int(rows[-1]['timeline_timestamp_ns']) + grid_step_ns, interval.end_ns)
-        duration = samples[-1].timeline_timestamp_ns - samples[0].timeline_timestamp_ns
+        duration = (int(rows[-1]['timeline_timestamp_ns']) if per_frame
+                    else samples[-1].timeline_timestamp_ns) - samples[0].timeline_timestamp_ns
         if duration < self.spec.min_duration_ns:
             raise EpisodeBuildError(
                 f'duration {duration} ns < min_duration_ns '
@@ -322,7 +344,7 @@ class EpisodeBuilder:
             'parent_session_id': session_id,
             'parent_task_id': task_id,
             'subtask_id': subtask_id,
-            'segments': ([{**s.to_dict(), **overlap.to_dict()} for s in document.segments
+            'segments': ([_segment_metadata(s, overlap) for s in document.segments
                           if (overlap := s.time_range.intersection(TimeRange(start_ns, end_ns)))]
                          if self.spec.include_subtask_metadata else []),
             'row_range': [int(row.get('grid_row', row.get('anchor_frame_idx', 0)))

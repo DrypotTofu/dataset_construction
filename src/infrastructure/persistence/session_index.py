@@ -16,7 +16,7 @@ from infrastructure.persistence.session_reader import camera_bindings, load_sess
 from domain.alignment.columns import stream_column
 from infrastructure.persistence.alignment_revisions import RevisionStore
 from domain.paths import path_component
-from domain.constants import ARMS
+from domain.constants import ALIGN_ERROR_THRESHOLD_MS, ARMS
 from infrastructure.config.web_settings import (
     DEFAULT_ROOT,
     WebSettings,
@@ -226,7 +226,10 @@ class SessionIndex:
                     if hit is not None and hit[:2] == (path, fingerprint):
                         self._align_cache.move_to_end(session)
                         return fingerprint, hit[2]
-                rows = pd.read_csv(source)
+                rows = pd.read_csv(source, dtype={
+                    f'arm{arm}_source_{field}': 'string'
+                    for arm in ARMS for field in ('timestamp_ns', 'sample_index')
+                })
         except FileNotFoundError as exc:
             raise NoAlignment(f'no alignment table: {path}') from exc
         except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeError) as exc:
@@ -267,77 +270,26 @@ class SessionIndex:
         NaN fields (pose-invalid rows) become None. Includes the instrument
         label via datacollection's instrument table.
         """
-        from domain.instruments import instrument_label
+        from domain.robot_signals import robot_row_arms
         df = self.alignment(name)
         if not 0 <= row < len(df):
             raise IndexError(f'row {row} out of range [0, {len(df)})')
         r = df.iloc[row]
         prev = df.iloc[row - 1] if row > 0 else None
 
-        def g(col: str):
-            v = r.get(col)
-            if v is None:
-                return None
-            try:
-                f = float(v)
-            except (TypeError, ValueError):
-                return None
-            return None if f != f else round(f, 4)  # NaN -> None
-
-        arms: dict[str, dict] = {}
-        for a in ARMS:
-            pre = f'arm{a}_'
-            pos = [g(pre + c) for c in ('position_x', 'position_y', 'position_z')]
-            scope = [g(pre + c) for c in ('scope_position_x', 'scope_position_y',
-                                          'scope_position_z')]
-            quat = [g(pre + c) for c in ('orientation_w', 'orientation_x',
-                                         'orientation_y', 'orientation_z')]
-            inst = g(pre + 'instrument_type')
-            entry = {
-                'position_mm': pos,
-                'scope_position_mm': scope,
-                'orientation_wxyz': quat,
-                'gripper_angle': g(pre + 'gripper_angle'),
-                'instrument_type': inst,
-                'instrument': instrument_label(inst) if inst is not None else None,
-                'energy_instrument_status': g(pre + 'energy_instrument_status'),
-            }
-            entry['dpos_mm'] = None
-            if prev is not None and all(v is not None for v in scope):
-                dv: list[float] = []
-                ok = True
-                for k, c in enumerate(('scope_position_x', 'scope_position_y',
-                                       'scope_position_z')):
-                    pv = prev.get(pre + c)
-                    if pv is None:
-                        ok = False
-                        break
-                    try:
-                        pf = float(pv)
-                    except (TypeError, ValueError):
-                        ok = False
-                        break
-                    if pf != pf:  # NaN
-                        ok = False
-                        break
-                    dv.append(scope[k] - pf)
-                if ok:
-                    entry['dpos_mm'] = round(
-                        float(np.sqrt(sum(x * x for x in dv))), 4)
-            arms[f'arm{a}'] = entry
-        return {'row': int(row), 'arms': arms}
+        return {'row': int(row), 'arms': robot_row_arms(r, prev)}
 
     # -------------------------------------------------------------- motion
     @staticmethod
-    def _joint_values(values: np.ndarray, rows: np.ndarray) -> list:
+    def _joint_values(values: np.ndarray) -> list:
         """JSON-safe joint samples: missing/invalid values stay gaps, not zero."""
         return [round(float(value), 4) if np.isfinite(value) else None
-                for value in values[rows]]
+                for value in values]
 
     @staticmethod
     def _raw_joint_series(session: Path, df: pd.DataFrame,
                           arms: list[int]) -> dict:
-        """Interpolate raw TwinCAT joints for alignments created without them.
+        """Load measured TwinCAT joints for alignments created without them.
 
         Joint columns are optional in the grid. PLC Joint_Angles are in degrees.
         """
@@ -354,8 +306,8 @@ class SessionIndex:
             tracks = load_arm_tracks(manifest, session)
             metadata = load_session_json(session)
             max_gap_ms = (metadata.get('capture_processing') or {}).get(
-                'max_match_gap_ms', 18)
-            max_gap_ns = int(float(max_gap_ms) * 1e6)
+                'max_match_gap_ms', ALIGN_ERROR_THRESHOLD_MS)
+            max_gap_ns = round(float(max_gap_ms) * 1e6)
             times = df['timeline_timestamp_ns'].to_numpy(dtype=np.int64)
         except (OSError, ValueError, KeyError, TypeError,
                 SessionReadError, AlignmentError):
@@ -364,23 +316,21 @@ class SessionIndex:
         out: dict = {}
         for arm in arms:
             track = tracks.get(arm)
-            if track is None or not track.joints or track.timestamps_ns.size < 2:
+            if track is None or not track.joints:
                 continue
-            ts = track.timestamps_ns
-            right = np.searchsorted(ts, times, side='left')
-            left = right - 1
-            valid = (left >= 0) & (right < ts.size)
-            safe_right = np.clip(right, 0, ts.size - 1)
-            safe_left = np.clip(left, 0, ts.size - 1)
-            valid &= (ts[safe_right] - ts[safe_left]) <= max_gap_ns
+            source_column = f'arm{arm}_source_sample_index'
+            if source_column in df:
+                indices = df[source_column].fillna('-1').to_numpy(dtype=np.int64)
+            else:
+                samples = [track.nearest_sample(int(time), max_gap_ns=max_gap_ns)[0]
+                           for time in times]
+                indices = np.asarray([-1 if index is None else index for index in samples], dtype=np.int64)
+            valid = (indices >= 0) & (indices < track.frame_count)
             series = {}
             for joint, values in sorted(track.joints.items()):
-                interpolated = np.full(times.size, np.nan, dtype=float)
-                if np.any(valid):
-                    interpolated[valid] = np.interp(
-                        times[valid].astype(float), ts.astype(float),
-                        np.asarray(values, dtype=float))
-                series[joint] = interpolated
+                matched = np.full(times.size, np.nan, dtype=float)
+                matched[valid] = values[indices[valid]]
+                series[joint] = matched
             out[f'arm{arm}'] = series
         return out
 
@@ -416,17 +366,17 @@ class SessionIndex:
             if columns:
                 payload['joints'][arm] = {
                     c[len(f'{arm}_'):]: self._joint_values(
-                        df[c].to_numpy(dtype=float), rows)
+                        df[c].to_numpy(dtype=float)[rows])
                     for c in columns
                 }
             else:
                 missing_joint_arms.append(a)
 
         raw_joints = self._raw_joint_series(
-            grid.session_dir, df, missing_joint_arms)
+            grid.session_dir, df.iloc[rows], missing_joint_arms)
         for arm, series in raw_joints.items():
             payload['joints'][arm] = {
-                joint: self._joint_values(values, rows)
+                joint: self._joint_values(values)
                 for joint, values in series.items()
             }
 

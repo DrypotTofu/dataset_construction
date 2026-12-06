@@ -10,7 +10,7 @@ from domain.session import SessionManifest
 from infrastructure.config.profiles import EffectiveProfile, build_effective_profile, default_processing_profile
 from infrastructure.persistence.alignment_inputs import build_alignment, load_camera_track
 from infrastructure.persistence.alignment_revisions import RevisionStore, _write_csv_atomic
-from infrastructure.persistence.atomic_io import atomic_write_json, file_lock, sha256_file
+from infrastructure.persistence.atomic_io import atomic_write_json, file_lock, read_json, sha256_file
 from infrastructure.persistence.lineage import ArtifactRecord, read_lineage, write_lineage
 from infrastructure.persistence.session_reader import build_session_manifest
 from infrastructure.version import detect_code_version
@@ -22,6 +22,9 @@ class FileAlignmentWorkspace(RevisionStore):
 
     def load_camera(self, stream):
         return load_camera_track(self.session_dir, stream)
+
+    def baseline_manifest(self):
+        return read_json(self.root / 'auto' / 'manifest.json') or {}
 
     def save_baseline(self, rows, timeline, quality, manifest):
         out = self.root / 'auto'

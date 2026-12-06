@@ -14,6 +14,17 @@ from infrastructure.persistence.episode_artifacts import write_episodes
 from interfaces.cli.session import _profile, _session
 
 
+def _acceptance_records(episodes) -> list[dict]:
+    records = []
+    for episode in episodes:
+        acceptance = episode.metadata['episode_acceptance']
+        method = acceptance['acceptance_method']
+        decision = acceptance['human_review'] if method == 'human_review' else acceptance
+        records.append({'episode_id': episode.episode_id, 'method': method,
+                        'reviewer': decision.get('reviewer'), 'reviewed_at': decision.get('reviewed_at')})
+    return records
+
+
 def cmd_generate(args) -> int:
     from application.episode.builder import BuildResult
 
@@ -22,6 +33,7 @@ def cmd_generate(args) -> int:
     report_job_progress('核对来源与验收', 10)
     print('Checking source versions and Episode acceptance')
     episodes = workbench.selected(args.source_key, args.episode, verify=True)
+    acceptances = _acceptance_records(episodes)
     adjuster, spec, doc = workbench.adjuster, workbench.spec, workbench.document
     exporter = workbench.exporter(episodes)
     plan = exporter.plan(episodes)
@@ -30,10 +42,12 @@ def cmd_generate(args) -> int:
 
     def check_publication():
         fresh = create_dataset_workbench(workbench.session, _profile(args))
-        fresh.selected(args.source_key, args.episode, verify=True)
+        if _acceptance_records(fresh.selected(args.source_key, args.episode, verify=True)) != acceptances:
+            raise WorkbenchConflict('Episode acceptance changed during dataset generation')
 
     with _artifact_output(args, adjuster, doc, snapshot, 'dataset_export',
-                          check_publication=check_publication) as (out, stage):
+                          check_publication=check_publication,
+                          parameters={'episode_acceptance': acceptances}) as (out, stage):
         if stage is None:
             print(json.dumps({'out': str(out), 'reused': True}))
             return 0
@@ -71,7 +85,8 @@ def cmd_generate(args) -> int:
         report.update(out=str(out / format_name),
                       status='verified' if roundtrip is not None else 'written',
                       source=workbench.source, source_key=args.source_key,
-                      episode_ids=args.episode, profile=exporter.profile.to_dict())
+                      episode_ids=args.episode, episode_acceptance=acceptances,
+                      profile=exporter.profile.to_dict())
         if roundtrip is not None:
             report['roundtrip'] = roundtrip
         if report.get('file'):

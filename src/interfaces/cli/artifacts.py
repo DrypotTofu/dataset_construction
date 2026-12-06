@@ -27,9 +27,10 @@ def _artifact_index_needs_repair(index_path: Path, lineage_path: Path) -> bool:
 
 
 @contextmanager
-def _artifact_output(args, adjuster, doc, snapshot, kind, *, check_publication=None):
+def _artifact_output(args, adjuster, doc, snapshot, kind, *, check_publication=None,
+                     parameters=None):
     session = adjuster.session_dir
-    key = sha256_json({'inputs': snapshot, 'parameters': _job_params(args),
+    key = sha256_json({'inputs': snapshot, 'parameters': {**_job_params(args), **(parameters or {})},
                        'profile': adjuster.config_hash, 'code': adjuster.code_version})
     group = session / kind
     target = (Path(args.out) if args.out else group / key[:16]).resolve()

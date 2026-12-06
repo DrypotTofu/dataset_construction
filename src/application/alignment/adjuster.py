@@ -23,11 +23,13 @@ from typing import Any, ContextManager, Iterable, Protocol
 
 import numpy as np
 
-from domain.alignment.camera_anchor import AlignmentResult, CameraTrack
+from domain.alignment.camera_anchor import AlignmentResult, CameraTrack, camera_groups, endoscope_pairs
 from domain.alignment.columns import stream_column_key
+from domain.alignment.frame_quality import update_camera_matches
 from domain.alignment.matching import nearest_index
 from domain.alignment.revision import (
     GRID_SEMANTICS,
+    SUPPORTED_GRID_SEMANTICS,
     RevisionConflict,
     RevisionError,
     RevisionInfo,
@@ -41,9 +43,10 @@ from domain.adjustments import (
     AdjustmentScope,
     AlignmentStage,
     ManualAdjustment,
-    adjustment_from_request,
+    calculate_offset,
 )
 from domain.quality import Flags, QualityReport, severity
+from domain.robot_signals import robot_row_arms
 from domain.session import SessionManifest
 from domain.timeline import NS_PER_MS, Timeline, TimeRange
 from domain.fingerprints import sha256_json
@@ -86,6 +89,7 @@ class ProcessingProfile(Protocol):
 class AlignmentWorkspace(Protocol):
     def align(self, manifest: SessionManifest, **options: Any) -> AlignmentResult: ...
     def load_camera(self, stream: StreamSpec) -> CameraTrack: ...
+    def baseline_manifest(self) -> dict: ...
     def save_baseline(self, rows: list[dict], timeline: list[dict], quality: dict,
                       manifest: dict) -> Path: ...
     def write_lineage(self, current: RevisionInfo, previous: RevisionInfo | None) -> None: ...
@@ -111,40 +115,19 @@ class AlignmentAdjuster:
             * NS_PER_MS))
         self.required_robot_signals = tuple(
             self.profile.get('alignment', 'required_robot_signals', default=[]))
-        self.joint_match = bool(self.profile.get('alignment', 'joint_match', default=True))
-        self.anchor_stream_id = self._resolve_grid_anchor()
+        self.eyes, self.wrists = camera_groups(manifest)
+        self.anchor_stream_id = self.wrists[0]
         self._auto: AlignmentResult | None = None
+        self._eye_pair_times: dict[tuple[str, str], int] | None = None
 
-    # -- manifests / anchors ---------------------------------------------
-    def _resolve_grid_anchor(self) -> str:
-        configured = str(self.profile.get('alignment', 'anchor_stream',
-                                          default='') or '')
-        if configured and self.manifest.get(configured) is not None:
-            return configured
-        if self.manifest.get('endoscope.left') is not None:
-            return 'endoscope.left'
-        images = self.manifest.image_streams
-        if not images:
-            raise AdjustmentError(
-                f'{self.session_dir}: no image stream to anchor the grid on')
-        return images[0].stream_id
-
-    def _image_stream_ids(self) -> list[str]:
-        return [s.stream_id for s in self.manifest.image_streams
-                if s.stream_id != self.anchor_stream_id]
-
-    def _grid_fps(self) -> float | None:
-        if self.manifest.source_schema == 'v2':
-            return float(self.profile.get('alignment', 'target_fps'))
-        return None
+    def _grid_fps(self) -> float:
+        return float(self.profile.get('alignment', 'target_fps'))
 
     # -- automatic baseline ----------------------------------------------
     def _align_offsets(self, offsets: dict[str, int]) -> AlignmentResult:
         return self.store.align(
-            self.manifest, anchor_stream_id=self.anchor_stream_id,
-            other_stream_ids=self._image_stream_ids(), offsets_ns=offsets,
-            max_match_gap_ns=self.max_match_gap_ns, target_fps=self._grid_fps(),
-            joint_match=self.joint_match, required_robot_signals=self.required_robot_signals)
+            self.manifest, offsets_ns=offsets, max_match_gap_ns=self.max_match_gap_ns,
+            required_robot_signals=self.required_robot_signals)
 
     def auto_result(self) -> AlignmentResult:
         if self._auto is None:
@@ -152,12 +135,12 @@ class AlignmentAdjuster:
         return self._auto
 
     def auto_timeline(self) -> Timeline:
-        rows = timeline_rows_from_grid(self.auto_result().rows,
-                                       self.manifest.stream_ids)
+        grid = self.reference_rows(0)
+        rows = timeline_rows_from_grid(grid, self.manifest.stream_ids)
         return Timeline.from_rows(rows,
                                   reference_timeline_id=REFERENCE_TIMELINE_ID,
                                   alignment_revision=0,
-                                  grid_size=len(self.auto_result().rows))
+                                  grid_size=len(grid))
 
     def materialize_auto(self) -> Path:
         """Write the automatic baseline under ``alignment/auto`` (idempotent)."""
@@ -171,6 +154,8 @@ class AlignmentAdjuster:
             'schema_version': 2,
             'session_id': self.manifest.session_id,
             'reference_timeline_id': REFERENCE_TIMELINE_ID,
+            'grid_semantics': GRID_SEMANTICS,
+            'reference_grid_hash': sha256_json(result.grid_timestamps_ns),
             'anchor_stream_id': self.anchor_stream_id,
             'offsets_ns': {},
             'stats': result.stats,
@@ -192,21 +177,16 @@ class AlignmentAdjuster:
     def config_hash(self) -> str:
         return self.profile.hash or sha256_json(self.profile.data)
 
-    def matches_alignment_config(self, manifest: dict, quality: dict) -> bool:
-        if manifest.get('config_hash') == self.config_hash:
-            return True
-        if 'stage' in quality.get('gate', {}):
-            return False
-        alignment = self.profile.alignment
-        manual = {key: value for key, value in alignment['manual'].items()
-                  if key not in ('min_robot_coverage', 'stage_gates')}
-        legacy = {**self.profile.data, 'alignment': {**alignment, 'manual': manual}}
-        return manifest.get('config_hash') == sha256_json(legacy)
+    def matches_alignment_config(self, manifest: dict) -> bool:
+        return (manifest.get('grid_semantics') == GRID_SEMANTICS
+                and manifest.get('config_hash') == self.config_hash)
 
     def revisions(self) -> list[RevisionInfo]:
         out = []
         for revision in self.store.list_revisions():
-            out.append(self.store.read_info(revision))
+            info = self.store.read_info(revision)
+            if info.manifest.get('grid_semantics') == GRID_SEMANTICS:
+                out.append(info)
         return out
 
     def revisions_payload(self) -> list[dict[str, Any]]:
@@ -241,74 +221,60 @@ class AlignmentAdjuster:
             f'{stream_id}: frame index {index} not present in metadata')
 
     def auto_timestamp_for_sample(self, stream_id: str, sample_id: str) -> int:
-        spec = self.manifest.require(stream_id)
-        track = self.store.load_camera(spec)
-        _, position = self._find_sample(stream_id, sample_id, track=track)
-        source_ts = int(track.source_timestamps_ns[position])
-        if track.clock_domain == 'host_pc':
-            return self.auto_result().clock_fit.predict_ns(source_ts)
-        return source_ts
+        if stream_id not in self.eyes:
+            raise AdjustmentError('choose a sample from the endoscope pair')
+        if self._eye_pair_times is None:
+            first, second = [self.store.load_camera(self.manifest.require(sid)) for sid in self.eyes]
+            a, b, times = endoscope_pairs(first, second, self.auto_result().clock_fit)
+            self._eye_pair_times = {
+                (sid, track.sample_id(i)): int(t)
+                for sid, track, indices in zip(self.eyes, (first, second), (a, b))
+                for i, t in zip(indices, times)
+            }
+        try:
+            return self._eye_pair_times[(stream_id, str(sample_id))]
+        except KeyError as exc:
+            raise AdjustmentError('the selected endoscope frame has no locked partner') from exc
 
     def calculate_offset(self, stream_id: str, sample_id: str,
                          target_robot_timestamp_ns: int) -> int:
         """``delta = target_robot - auto_timestamp`` for one anchor sample."""
         auto = self.auto_timestamp_for_sample(stream_id, sample_id)
-        if not isinstance(target_robot_timestamp_ns, int):
-            raise AdjustmentError('target_robot_timestamp_ns must be int ns')
-        return int(target_robot_timestamp_ns) - auto
+        return calculate_offset(auto, target_robot_timestamp_ns)
 
     def make_adjustment(self, *, scope: str, anchor_stream_id: str,
                         anchor_sample_id: str,
                         target_robot_timestamp_ns: int,
                         base_revision: int | None = None,
-                        stream_id: str | None = None,
                         group_id: str | None = None,
-                        allow_individual_stereo_adjustment: bool | None = None,
                         reason: str = DEFAULT_ADJUSTMENT_REASON,
                         created_by: str = '',
-                        stage: str = AlignmentStage.ROBOT) -> ManualAdjustment:
-        if stage not in AlignmentStage.ALL:
-            raise AdjustmentError(f'unknown alignment stage {stage!r}')
-        if stage == AlignmentStage.CAMERA:
-            spec = self.manifest.require(anchor_stream_id)
-            if anchor_stream_id == self.anchor_stream_id or spec.role != 'wrist':
-                raise AdjustmentError(
-                    '相机间对齐只调整腕部相机，目标参考为内窥镜主视角')
-            if scope != AdjustmentScope.WRIST_GROUP:
-                raise AdjustmentError(
-                    '相机间对齐必须使用 scope=wrist_group，同时调整两台腕部相机')
-        if scope == AdjustmentScope.CAMERA_GROUP and (
-                stage != AlignmentStage.ROBOT or anchor_stream_id != self.anchor_stream_id):
-            raise AdjustmentError(
-                '四路图像与机器人对齐必须以内窥镜主视角作为整体锚点')
+                        stage: str = AlignmentStage.CAMERA) -> ManualAdjustment:
+        if scope != AdjustmentScope.STEREO_GROUP or stage != AlignmentStage.CAMERA:
+            raise AdjustmentError('manual alignment only permits moving the locked endoscope pair')
+        if anchor_stream_id not in self.eyes:
+            raise AdjustmentError('choose one eye of the endoscope pair')
+        group = self.manifest.require(anchor_stream_id).stereo_group
+        if group_id is not None and group_id != group:
+            raise AdjustmentError('the selected group is not the endoscope stereo group')
         if base_revision is None:
             base_revision = self.current_revision()
-        auto = self.auto_timestamp_for_sample(anchor_stream_id,
-                                              anchor_sample_id)
-        if allow_individual_stereo_adjustment is None:
-            allow_individual_stereo_adjustment = bool(
-                self.profile.get('alignment', 'manual',
-                                 'allow_individual_stereo_adjustment',
-                                 default=False))
-        adjustment = adjustment_from_request(
-            self.manifest,
-            base_revision=base_revision,
-            scope=scope,
-            anchor_stream_id=anchor_stream_id,
-            anchor_sample_id=str(anchor_sample_id),
-            auto_timestamp_ns=auto,
-            target_robot_timestamp_ns=int(target_robot_timestamp_ns),
-            stream_id=stream_id or anchor_stream_id,
-            group_id=group_id,
-            allow_individual_stereo_adjustment=allow_individual_stereo_adjustment,
-            reason=reason,
-            created_by=created_by,
-            stage=stage)
-        return adjustment
+        self._check_base_revision(base_revision)
+        base = (self.store.read_info(base_revision).manifest
+                if base_revision else self.store.baseline_manifest())
+        if base.get('grid_semantics') != GRID_SEMANTICS:
+            raise AdjustmentError('run automatic alignment before adjusting the endoscope')
+        auto = self.auto_timestamp_for_sample(anchor_stream_id, anchor_sample_id)
+        return ManualAdjustment.create(
+            scope=scope, stream_ids=self.eyes, anchor_stream_id=anchor_stream_id,
+            anchor_sample_id=anchor_sample_id, auto_timestamp_ns=auto,
+            target_robot_timestamp_ns=target_robot_timestamp_ns, base_revision=base_revision,
+            group_id=group, reason=reason, created_by=created_by, stage=stage)
 
     # -- preview ----------------------------------------------------------
-    def _grid_step_ns(self) -> int:
-        rows = self.auto_result().rows
+    def _grid_step_ns(self, rows: list[dict] | None = None) -> int:
+        if rows is None:
+            rows = self.reference_rows()
         if len(rows) < 2:
             return int(33 * NS_PER_MS)
         ts = [int(r['timeline_timestamp_ns']) for r in rows]
@@ -327,28 +293,30 @@ class AlignmentAdjuster:
                 * 1_000_000_000))
         if window_ns <= 0:
             raise AdjustmentError('window_ns must be > 0')
-        rows = self.auto_result().rows
-        n = len(rows)
+        before_rows = self.reference_rows(adjustment.base_revision)
+        before_times = np.array([int(row['timeline_timestamp_ns']) for row in before_rows], dtype=np.int64)
         center, _ = nearest_index(
-            np.asarray(self.auto_result().grid_timestamps_ns, dtype=np.int64),
-            adjustment.target_robot_timestamp_ns)
-        step = self._grid_step_ns()
+            before_times, adjustment.target_robot_timestamp_ns)
+        step = self._grid_step_ns(before_rows)
         half = max(2, int(round(window_ns / max(step, 1))))
         start = max(0, center - half)
-        end = min(n, center + half + 1)
-        current = self.store.current()
-        before_rows = self._base_rows(current)
-        after_offsets = adjustment.offsets(current.offsets_ns if current else {})
+        end = min(len(before_rows), center + half + 1)
+        after_offsets = adjustment.offsets()
         after = self._align_offsets(after_offsets)
-        self._check_reference_grid(current, after)
         self._check_base_revision(adjustment.base_revision)
         quality = self._quality_for(after, stage=adjustment.stage, base_rows=before_rows)
+        after_times = np.array(after.grid_timestamps_ns, dtype=np.int64)
+        # Playback uses active row numbers. Compare both revisions over the same
+        # PLC times, mapping each displayed row to its closest new reference row.
+        start = max(start, int(np.searchsorted(before_times, int(after_times[0]) - step)))
+        end = min(end, int(np.searchsorted(before_times, int(after_times[-1]) + step, side='right')))
+        if start >= end:
+            raise AdjustmentError('preview window does not overlap the adjusted timeline')
         before_window = before_rows[start:end]
-        after_window = after.rows[start:end]
-        if not before_window or not after_window:
-            raise AdjustmentError('preview window produced no rows')
+        projected = [nearest_index(after_times, int(t))[0] for t in before_times[start:end]]
+        after_window = [after.rows[i] for i in projected]
 
-        frame_index = center - start
+        frame_index = max(0, min(len(before_window) - 1, center - start))
         frame_before = before_window[frame_index]
         frame_after = after_window[frame_index]
         before_cov = sum(map(_row_valid, before_window)) / len(before_window)
@@ -361,19 +329,11 @@ class AlignmentAdjuster:
 
         out_ranges: list[dict[str, int]] = []
         error_flags = {Flags.CAMERA_OUT_OF_RANGE, Flags.OUTSIDE_ROBOT_COVERAGE,
-                       Flags.MATCH_GAP_EXCEEDED}
-        for rng in _ranges_for_flags(after_window, error_flags):
+                       Flags.MATCH_GAP_EXCEEDED, Flags.UNPAIRED_CAMERA_FRAME}
+        for rng in _ranges_for_flags(after_window, error_flags, before_times[start:end].tolist()):
             out_ranges.append({'start_ns': rng.start_ns, 'end_ns': rng.end_ns})
 
         warnings: list[str] = []
-        if adjustment.stereo_sync_broken:
-            warnings.append(
-                '双目相对同步已被破坏：只调整了单目，请确认这是有意操作')
-        for name, members in self.manifest.stereo_groups().items():
-            values = {after_offsets.get(s.stream_id, 0) for s in members}
-            if len(values) > 1:
-                warnings.append(
-                    f'双目组 {name} 各目偏移不一致 ({sorted(values)} ns)')
         warnings.extend(quality['warnings'])
 
         residual = self._residual_drift(adjustment, anchor_targets, warnings)
@@ -384,9 +344,7 @@ class AlignmentAdjuster:
             anchor={
                 'stream_id': adjustment.anchor_stream_id,
                 'stage': adjustment.stage,
-                'reference_stream_id': (self.anchor_stream_id
-                                        if adjustment.stage == AlignmentStage.CAMERA
-                                        else self.manifest.reference_stream_id),
+                'reference_stream_id': self.anchor_stream_id,
                 'sample_id': adjustment.anchor_sample_id,
                 'auto_timestamp_ns': adjustment.auto_timestamp_ns,
                 'target_robot_timestamp_ns': adjustment.target_robot_timestamp_ns,
@@ -396,8 +354,9 @@ class AlignmentAdjuster:
                 'before': _row_summary(frame_before, self.manifest),
                 'after': _row_summary(frame_after, self.manifest),
             },
-            window_rows=[{'row': start + offset, **_row_summary(r, self.manifest)}
-                         for offset, r in enumerate(after_window)],
+            window_rows=[{'row': start + offset, **_row_summary(after.rows[i], self.manifest),
+                          'arms': robot_row_arms(after.rows[i], after.rows[i - 1] if i else None)}
+                         for offset, i in enumerate(projected)],
             coverage_before=before_cov,
             coverage_after=after_cov,
             over_gap_count=over_gap,
@@ -434,14 +393,23 @@ class AlignmentAdjuster:
                 'threshold_ns': threshold, 'suspected': suspected}
 
     # -- rebuild ----------------------------------------------------------
-    def _base_rows(self, current: RevisionInfo | None) -> list[dict[str, Any]]:
-        return self.store.read_grid(current.revision) if current else self.auto_result().rows
+    def reference_rows(self, revision: int | None = None) -> list[dict[str, Any]]:
+        revision = self.current_revision() if revision is None else revision
+        manifest = self.store.read_info(revision).manifest if revision else self.store.baseline_manifest()
+        if manifest.get('grid_semantics') != GRID_SEMANTICS:
+            if not revision and not manifest:
+                return self.auto_result().rows
+            raise RevisionError('reference grid uses old alignment rules; run automatic alignment again')
+        try:
+            rows = self.store.read_grid(revision)
+        except RevisionNotFound:
+            if revision:
+                raise
+            return self.auto_result().rows
+        return self.review_camera_matches(rows)
 
-    def _check_reference_grid(self, current: RevisionInfo | None, result: AlignmentResult) -> None:
-        if current is not None:
-            self.store.require_usable(current.revision)
-            if current.manifest.get('reference_grid_hash') != sha256_json(result.grid_timestamps_ns):
-                raise RevisionConflict('reference grid changed; revert to auto before rebuilding')
+    def review_camera_matches(self, rows: list[dict]) -> list[dict]:
+        return update_camera_matches(rows, (stream.id for stream in self.manifest.image_streams))
 
     def rebuild(self, adjustment: ManualAdjustment, *,
                 activate: bool = True, force: bool = False, force_reason: str = '',
@@ -459,13 +427,12 @@ class AlignmentAdjuster:
                 revision = current + 1
             current_info = self.store.current()
             before_offsets = current_info.offsets_ns if current_info else {}
-            after_offsets = adjustment.offsets(before_offsets)
+            after_offsets = adjustment.offsets()
             result = self._align_offsets(after_offsets)
             timeline_rows = timeline_rows_from_grid(result.rows,
                                                     self.manifest.stream_ids)
-            self._check_reference_grid(current_info, result)
             quality = self._quality_for(result, stage=adjustment.stage,
-                                        base_rows=self._base_rows(current_info))
+                                        base_rows=self.reference_rows(current))
             forced = force and quality['gate']['can_force']
             require_running_job()
             manifest = {
@@ -547,31 +514,21 @@ class AlignmentAdjuster:
         min_coverage = float(self.profile.get('alignment', 'min_coverage',
                                               default=0.5))
         min_robot = self.profile.get('alignment', 'manual', 'min_robot_coverage', default=0.99)
-        options = self.profile.get('alignment', 'manual', 'stage_gates', stage, default={})
-        camera_stage = stage == AlignmentStage.CAMERA
-        max_drop = options.get('max_anchor_coverage_drop', 0.0) if camera_stage else options.get('max_coverage_drop')
-        if max_drop is None:
-            max_drop = self.profile.get('alignment', 'manual', 'max_coverage_drop', default=0.1)
+        max_drop = self.profile.get('alignment', 'manual', 'max_coverage_drop', default=0.1)
         camera_coverage = coverages['camera_coverage']
         baseline = self._coverages(base_rows) if base_rows is not None else None
-        compared = camera_coverage[self.anchor_stream_id] if camera_stage else coverage
-        base = ((baseline['camera_coverage'][self.anchor_stream_id] if camera_stage
-                 else baseline['coverage']) if baseline is not None else None)
+        base = baseline['coverage'] if baseline is not None else None
         failures = []
         warnings: list[str] = []
-        if stage != 'auto' and (pose_rows == 0 or pose_coverage < min_robot):
+        if pose_rows == 0 or pose_coverage < min_robot:
             failures.append('robot_coverage')
             warnings.append(f'robot coverage {pose_coverage:.1%} < required {min_robot:.1%}')
-        if camera_stage and compared <= 0:
-            failures.append('anchor_coverage')
-            warnings.append('reference camera has no valid matches')
-        if not camera_stage and (valid_rows == 0 or coverage < min_coverage):
+        if valid_rows == 0 or coverage < min_coverage:
             failures.append('min_coverage')
             warnings.append(f'coverage {coverage:.1%} < required {min_coverage:.1%}')
-        if base is not None and base - compared > max_drop + 1e-12:
+        if base is not None and base - coverage > max_drop + 1e-12:
             failures.append('coverage_drop')
-            label = f'{self.anchor_stream_id} coverage' if camera_stage else 'coverage'
-            warnings.append(f'{label} dropped from {base:.1%} to {compared:.1%} '
+            warnings.append(f'coverage dropped from {base:.1%} to {coverage:.1%} '
                             f'(max drop {max_drop:.1%})')
 
         flags: dict[str, int] = {}
@@ -582,17 +539,11 @@ class AlignmentAdjuster:
         if camera_ratio < 0.5:
             warnings.append(
                 f'camera match validity {camera_ratio:.2%} is low')
-        if self._grid_fps() is not None:
-            limit = float(self.profile.get('alignment', 'max_clock_residual_ms'))
-            clocks = {'PC to PLC': stats.get('clock_fit', {}), **stats.get('camera_clocks', {})}
-            for name, clock in clocks.items():
-                if clock.get('residual_max_abs_ms', 0) > limit:
-                    warnings.append(f'{name}: clock residual exceeds {limit:g} ms')
-                if clock.get('capture_latency_uncalibrated'):
-                    warnings.append(f'{name}: capture-to-exposure delay has not been measured')
-        for group, relative in stats.get('stereo_relative_offset_ns', {}).items():
-            warnings.append(
-                f'stereo group {group} has relative offset {relative / NS_PER_MS:.1f} ms')
+        limit = float(self.profile.get('alignment', 'max_clock_residual_ms'))
+        clocks = {'PC to PLC': stats.get('clock_fit', {}), **stats.get('camera_clocks', {})}
+        for name, clock in clocks.items():
+            if clock.get('residual_max_abs_ms', 0) > limit:
+                warnings.append(f'{name}: clock residual exceeds {limit:g} ms')
 
         report = QualityReport(metrics={
             'rows': evaluated,
@@ -609,6 +560,10 @@ class AlignmentAdjuster:
             'camera_error_ms': stats.get('camera_error_ms', {}),
             'camera_to_anchor_error_ms': stats.get('camera_to_anchor_error_ms', {}),
             'camera_spread_ms': stats.get('camera_spread_ms', {}),
+            'locked_frame_pairs': stats.get('locked_frame_pairs', {}),
+            'wrist_pairing_basis': stats.get('wrist_pairing_basis'),
+            'unpaired_camera_rows': stats.get('unpaired_camera_rows', {}),
+            'omitted_camera_frames': stats.get('omitted_camera_frames', {}),
             'clock_fit': stats.get('clock_fit', {}),
             'camera_clocks': stats.get('camera_clocks', {}),
             'anchor_stream_id': self.anchor_stream_id,
@@ -619,11 +574,11 @@ class AlignmentAdjuster:
         payload['warnings'] = warnings
         payload['gate'] = {
             'stage': stage,
-            'metric': self.anchor_stream_id if camera_stage else 'coverage',
-            'coverage': compared,
+            'metric': 'coverage',
+            'coverage': coverage,
             'base_coverage': base,
             'min_coverage': min_coverage,
-            'min_robot_coverage': min_robot if stage != 'auto' else None,
+            'min_robot_coverage': min_robot,
             'max_coverage_drop': max_drop,
             'failures': failures,
             'can_force': failures == ['coverage_drop'],
@@ -652,13 +607,17 @@ class AlignmentAdjuster:
     def _switch_revision(self, revision: int, *,
                          redo: list[int] | None = None, force_reason: str = '',
                          operator: str = '') -> RevisionInfo | None:
+        if revision == 0 and self.store.baseline_manifest().get('grid_semantics') != GRID_SEMANTICS:
+            raise RevisionError('run automatic alignment before activating the baseline')
         if revision > 0:
             info = self.store.read_info(revision) if force_reason else self.store.require_usable(revision)
-            if info.manifest.get('grid_semantics') != GRID_SEMANTICS:
-                raise RevisionError('revision predates the fixed robot grid; rebuild it')
+            if info.manifest.get('grid_semantics') not in SUPPORTED_GRID_SEMANTICS:
+                raise RevisionError('revision has an unsupported reference grid; rebuild it')
             if info.manifest.get('reference_grid_hash') != sha256_json(
-                    self.auto_result().grid_timestamps_ns):
-                raise RevisionConflict('revision uses a different automatic reference grid')
+                    [int(row['timeline_timestamp_ns']) for row in self.reference_rows(revision)]):
+                raise RevisionConflict('revision reference timestamps no longer match its manifest')
+            if info.manifest.get('capture_sha256') != self.store.capture_hashes():
+                raise RevisionConflict('revision uses different capture inputs; rebuild it')
             if force_reason and not info.quality_ok:
                 if not self._can_force_revision(info):
                     raise RevisionError('this revision has a quality failure that cannot be overridden')
@@ -757,6 +716,7 @@ def _row_summary(row: dict[str, Any], manifest: SessionManifest) -> dict[str, An
             'camera_error_ms': number(row.get(f'{key}.camera_match_error_ms')),
             'in_range': number(row.get(f'{key}.in_range'), _as_bool),
             'gap_ok': number(row.get(f'{key}.gap_ok'), _as_bool),
+            'pair_missing': _as_bool(row.get(f'{key}.pair_missing')),
             'timestamp_kind': row.get(f'{key}.timestamp_kind'),
             'source_timestamp_ns': (str(row[f'{key}.source_timestamp_ns'])
                                     if row.get(f'{key}.source_timestamp_ns') is not None else None),
@@ -773,6 +733,8 @@ def _row_summary(row: dict[str, Any], manifest: SessionManifest) -> dict[str, An
             robot[f'arm{arm}'] = values
     return {
         'timeline_timestamp_ns': int(row['timeline_timestamp_ns']),
+        'endoscope_reference_timestamp_ns': str(row['endoscope_reference_timestamp_ns'])
+        if row.get('endoscope_reference_timestamp_ns') not in (None, '') else None,
         'valid': _row_valid(row),
         'quality_flags': sorted(_flag_set(row)),
         'streams': streams,
@@ -781,12 +743,11 @@ def _row_summary(row: dict[str, Any], manifest: SessionManifest) -> dict[str, An
     }
 
 
-def _ranges_for_flags(rows: Iterable[dict[str, Any]],
-                      flags: set[str]) -> list[TimeRange]:
-    rows = list(rows)
+def _ranges_for_flags(rows: list[dict[str, Any]], flags: set[str],
+                      playback_times: list[int]) -> list[TimeRange]:
     if not rows:
         return []
-    ts = [int(r['timeline_timestamp_ns']) for r in rows]
+    ts = playback_times
     if len(ts) > 1:
         step = int(statistics.median([b - a for a, b in zip(ts, ts[1:])
                                       if b > a] or [1]))

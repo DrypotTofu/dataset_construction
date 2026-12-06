@@ -31,7 +31,7 @@ class EpisodeSpec:
     on_invalid: str = 'reject'
     min_duration_ns: int = 0
     max_duration_ns: int | None = None
-    chunk_steps: int = 60
+    chunk_steps: int = 1
     include_subtask_metadata: bool = True
     preserve_source_timestamps: bool = True
     camera_streams: tuple[str, ...] = ()
@@ -115,7 +115,7 @@ class EpisodeSpec:
             on_invalid=str(data.get('on_invalid', 'reject')),
             min_duration_ns=integer('min_duration_ns', 0),
             max_duration_ns=integer('max_duration_ns', None),
-            chunk_steps=integer('chunk_steps', 60),
+            chunk_steps=integer('chunk_steps', 1),
             include_subtask_metadata=data.get('include_subtask_metadata', True),
             preserve_source_timestamps=data.get('preserve_source_timestamps', True),
             camera_streams=() if streams is None else streams,

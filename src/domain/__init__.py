@@ -20,9 +20,7 @@ from domain.adjustments import (
     AdjustmentError,
     AdjustmentScope,
     ManualAdjustment,
-    StereoLockedError,
     calculate_offset,
-    resolve_scope,
 )
 from domain.annotations import (
     AnnotationDocument,
@@ -49,7 +47,7 @@ __all__ = [
     'AdjustmentError', 'AdjustmentScope', 'AnnotationDocument', 'AnnotationError',
     'EpisodeSpec', 'EpisodeSummary', 'Flags', 'InstructionRef', 'ManifestError',
     'ManualAdjustment', 'NS_PER_MS', 'NS_PER_S', 'QualityIssue', 'QualityReport',
-    'SegmentAnnotation', 'SessionManifest', 'StereoLockedError', 'StreamSpec',
+    'SegmentAnnotation', 'SessionManifest', 'StreamSpec',
     'TimeRange', 'Timeline', 'TimelineError', 'TimelineSample', 'calculate_offset',
-    'ms_to_ns', 'ns_to_ms', 'resolve_scope',
+    'ms_to_ns', 'ns_to_ms',
 ]

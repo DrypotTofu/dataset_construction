@@ -30,7 +30,7 @@ from uuid import uuid4
 from typing import Any
 
 from domain.alignment.revision import (
-    GRID_SEMANTICS, RevisionConflict, RevisionError, RevisionInfo,
+    SUPPORTED_GRID_SEMANTICS, RevisionConflict, RevisionError, RevisionInfo,
     RevisionNotFound,
 )
 from infrastructure.persistence.atomic_io import (
@@ -193,7 +193,8 @@ class RevisionStore:
 
     # -- reading ----------------------------------------------------------
     def read_grid(self, revision: int) -> list[dict[str, str]]:
-        return _read_csv(self.revision_dir(revision) / 'grid.csv')
+        directory = self.revision_dir(revision) if revision else self.root / 'auto'
+        return _read_csv(directory / 'grid.csv')
 
     def read_timeline_rows(self, revision: int) -> list[dict[str, str]]:
         return _read_csv(self.revision_dir(revision) / 'timeline.csv')
@@ -208,9 +209,9 @@ class RevisionStore:
         if not (info.quality_ok or info.forced):
             raise RevisionError(
                 f'revision v{revision:04d} failed quality validation')
-        if info.manifest.get('grid_semantics') != GRID_SEMANTICS:
+        if info.manifest.get('grid_semantics') not in SUPPORTED_GRID_SEMANTICS:
             raise RevisionError(
-                f'revision v{revision:04d} predates the fixed robot grid; rebuild it')
+                f'revision v{revision:04d} has an unsupported reference grid; rebuild it')
         return info
 
     def redo_history(self) -> list[int]:

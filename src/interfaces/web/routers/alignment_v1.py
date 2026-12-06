@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import hmac
 import secrets
+from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import FileResponse, JSONResponse
@@ -21,27 +22,28 @@ from infrastructure.persistence.alignment_inputs import load_camera_track
 from infrastructure.persistence.alignment_revisions import RevisionConflict, RevisionError
 from infrastructure.config.profiles import default_processing_profile
 from application.jobs.execution import report_job_result
-from domain.adjustments import DEFAULT_ADJUSTMENT_REASON, AdjustmentError, StereoLockedError
+from domain.adjustments import DEFAULT_ADJUSTMENT_REASON, AdjustmentError
 from domain.fingerprints import sha256_json
+from domain.timeline import MIN_TIMESTAMP_NS, MAX_TIMESTAMP_NS
 from infrastructure.process.job_execution import run_operation
 from infrastructure.persistence.lineage import read_stale
 from infrastructure.video.frames import FrameService
 
 logger = logging.getLogger(__name__)
 _preview_secret = secrets.token_bytes(32)
+TimestampNs = Annotated[int, Field(ge=MIN_TIMESTAMP_NS, le=MAX_TIMESTAMP_NS)]
 
 
 class AdjustmentIn(BaseModel):
     base_revision: int = Field(ge=0)
-    scope: str
-    stage: str = 'robot'
+    scope: str = 'stereo_group'
+    stage: str = 'camera'
     group_id: str | None = None
     stream_id: str
     anchor_sample_id: str
-    target_robot_timestamp_ns: int
+    target_robot_timestamp_ns: TimestampNs
     window_ns: int | None = Field(default=None, ge=1, le=60_000_000_000)
-    anchor_targets: list[tuple[str, int]] = Field(default_factory=list, max_length=16)
-    allow_individual_stereo_adjustment: bool | None = None
+    anchor_targets: list[tuple[str, TimestampNs]] = Field(default_factory=list, max_length=16)
     reason: str = DEFAULT_ADJUSTMENT_REASON
     created_by: str = 'operator'
     workbench_key: str | None = None
@@ -88,9 +90,11 @@ def create_router(index, profile=None) -> APIRouter:
             session = index.session_dir(name)
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(404, str(exc)) from exc
-        manifest = build_session_manifest(session)
-        return create_alignment_adjuster(session, manifest=manifest,
-                                 profile=merged_profile)
+        try:
+            manifest = build_session_manifest(session)
+            return create_alignment_adjuster(session, manifest=manifest, profile=merged_profile)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     def _adjustment(adjuster: AlignmentAdjuster, body: AdjustmentIn):
         try:
@@ -101,13 +105,12 @@ def create_router(index, profile=None) -> APIRouter:
                 target_robot_timestamp_ns=body.target_robot_timestamp_ns,
                 base_revision=body.base_revision,
                 group_id=body.group_id,
-                allow_individual_stereo_adjustment=body.allow_individual_stereo_adjustment,
                 reason=body.reason,
                 created_by=body.created_by,
                 stage=body.stage)
-        except StereoLockedError as exc:
+        except RevisionConflict as exc:
             raise HTTPException(409, {'error': str(exc),
-                                      'code': 'stereo_locked'}) from exc
+                                      'code': 'revision_conflict'}) from exc
         except (AdjustmentError, ValueError) as exc:
             raise HTTPException(422, {'error': str(exc)}) from exc
 
@@ -121,15 +124,17 @@ def create_router(index, profile=None) -> APIRouter:
     @router.get('/sessions/{name}/alignment/row/{row}')
     def grid_row(name: str, row: int):
         adjuster = adjuster_for(name)
-        automatic = adjuster.auto_result()
         revision = adjuster.current_revision()
-        rows = adjuster.store.read_grid(revision) if revision else automatic.rows
+        try:
+            rows = adjuster.reference_rows(revision)
+        except (AdjustmentError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
         if not 0 <= row < len(rows):
             raise HTTPException(422, 'grid row out of range')
         summary = _row_summary(rows[row], adjuster.manifest)
         return {'row': row, 'rows': len(rows), 'revision': revision,
                 'anchor_stream_id': adjuster.anchor_stream_id,
-                'grid_step_ns': str(adjuster._grid_step_ns()),
+                'grid_step_ns': str(adjuster._grid_step_ns(rows)),
                 'timestamp_ns': str(summary['timeline_timestamp_ns']),
                 'next_timestamp_ns': (str(rows[row + 1]['timeline_timestamp_ns'])
                                       if row + 1 < len(rows) else None),
@@ -230,9 +235,6 @@ def create_router(index, profile=None) -> APIRouter:
                     f'--operator={body.created_by}']
             if body.group_id is not None:
                 argv += ['--group', body.group_id]
-            if body.allow_individual_stereo_adjustment is not None:
-                argv += ['--allow-individual-stereo' if body.allow_individual_stereo_adjustment
-                         else '--no-allow-individual-stereo']
             if not activate:
                 argv += ['--no-activate']
             if body.force:

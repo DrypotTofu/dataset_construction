@@ -4,6 +4,7 @@ from __future__ import annotations
 import gc
 import logging
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,8 @@ class LeRobotV3Exporter(DatasetExporter):
         prepared, reports = super().prepare(episodes)
         expected_step = 1e9 / self.profile.fps
         for episode in prepared:
+            if episode.spec.chunk_steps == 1:
+                continue
             has_device_time = any(frame.timestamp_kind for sample in episode.samples
                                   for frame in sample.frames.values())
             if has_device_time and any(
@@ -114,13 +117,14 @@ class LeRobotV3Exporter(DatasetExporter):
         out.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=f'.{out.name}-', dir=out.parent) as stage:
             staged = Path(stage) / 'dataset'
+            image_archive = Path(stage) / 'frames'
             dataset = LeRobotDataset.create(
                 self.profile.repo_id, fps=int(round(self.profile.fps)),
                 features=plan.features, robot_type=self.profile.robot_type,
-                root=staged, use_videos=bool(self.profile.image_sizes),
+                root=staged, use_videos=bool(self.profile.image_sizes), streaming_encoding=False,
                 vcodec={'libx264': 'h264'}.get(self.profile.video_codec, self.profile.video_codec))
             try:
-                total = self._save_episodes(dataset, prepared)
+                total = self._save_episodes(dataset, prepared, image_archive)
             except BaseException:
                 try:
                     dataset.finalize()
@@ -138,7 +142,7 @@ class LeRobotV3Exporter(DatasetExporter):
                 'episodes': len(prepared), 'frames': total,
                 'tasks': plan.tasks, 'policy_reports': reports}
 
-    def _save_episodes(self, dataset, episodes: list[EpisodeIR]) -> int:
+    def _save_episodes(self, dataset, episodes: list[EpisodeIR], image_archive: Path) -> int:
         total = 0
         for episode in episodes:
             for sample in episode.samples:
@@ -159,8 +163,26 @@ class LeRobotV3Exporter(DatasetExporter):
                     frame[self.feature_key(stream_id)] = rgb
                 dataset.add_frame(frame)
                 total += 1
+            saved_images = []
+            for stream_id in self.profile.image_sizes:
+                paths = dataset.episode_buffer[self.feature_key(stream_id)]
+                image_dir = Path(paths[0]).parent
+                retained_dir = image_archive / image_dir.relative_to(dataset.root)
+                # LeRobot deletes this episode's PNGs after encoding the video.
+                shutil.copytree(image_dir, retained_dir, copy_function=_link_or_copy)
+                saved_images.append((retained_dir, image_dir))
             dataset.save_episode(parallel_encoding=False)
+            for retained_dir, image_dir in saved_images:
+                image_dir.parent.mkdir(parents=True, exist_ok=True)
+                retained_dir.rename(image_dir)
         return total
+
+
+def _link_or_copy(source: str, target: str) -> None:
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copyfile(source, target)
 
 
 def _read_rgb(path: Path) -> np.ndarray:

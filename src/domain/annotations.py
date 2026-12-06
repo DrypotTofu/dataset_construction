@@ -87,6 +87,8 @@ class SegmentAnnotation:
     quality_flags: tuple[str, ...] = ()
     corrective: bool = False
     segment_id: str = ''
+    outcome: str = 'unknown'
+    recovery_start_ns: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.start_ns, int) or not isinstance(self.end_ns, int):
@@ -104,6 +106,14 @@ class SegmentAnnotation:
         if not isinstance(self.quality_flags, tuple):
             object.__setattr__(self, 'quality_flags',
                                tuple(str(f) for f in self.quality_flags))
+        if self.outcome not in ('success', 'failure', 'unknown'):
+            raise AnnotationError('subtask outcome must be success, failure or unknown')
+        if self.recovery_start_ns is not None:
+            if not self.corrective:
+                raise AnnotationError('recovery start requires a corrective segment')
+            if (type(self.recovery_start_ns) is not int
+                    or not self.start_ns <= self.recovery_start_ns < self.end_ns):
+                raise AnnotationError('recovery start must be inside the subtask interval')
 
     @property
     def time_range(self) -> TimeRange:
@@ -123,6 +133,9 @@ class SegmentAnnotation:
             'corrective': bool(self.corrective),
             'quality_flags': list(self.quality_flags),
             **({'segment_id': self.segment_id} if self.segment_id else {}),
+            **({'outcome': self.outcome} if self.outcome != 'unknown' else {}),
+            **({'recovery_start_ns': self.recovery_start_ns}
+               if self.recovery_start_ns is not None else {}),
         }
 
     @classmethod
@@ -142,6 +155,9 @@ class SegmentAnnotation:
             quality_flags=tuple(flags or ()),
             corrective=bool(data.get('corrective', False)),
             segment_id=str(data.get('segment_id', '')),
+            outcome=data.get('outcome', 'unknown'),
+            recovery_start_ns=(_annotation_ns(data['recovery_start_ns'])
+                               if data.get('recovery_start_ns') is not None else None),
         )
 
 
@@ -355,6 +371,11 @@ class AnnotationDocument:
                     or (self.kept_ranges and not any(r.start_ns <= ts < r.end_ns for r in self.kept_ranges))
                     or any(r.start_ns <= ts < r.end_ns for r in self.excluded_ranges)):
                 problems.append(f'events[{i}]: outside retained range')
+        for i, segment in enumerate(self.segments):
+            ts = segment.recovery_start_ns
+            if ts is not None and not any(part.start_ns <= ts < part.end_ns
+                                          for part in self.retained_ranges(segment.time_range)):
+                problems.append(f'segments[{i}]: recovery start is outside retained range')
         if self.vocabulary_lock:
             ids = [s.segment_id for s in self.segments]
             if '' in ids or len(ids) != len(set(ids)):

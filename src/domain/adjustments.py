@@ -20,7 +20,7 @@ from datetime import datetime
 from typing import Any
 
 from domain.session import SessionManifest
-from domain.streams import StreamSpec
+from domain.timeline import MIN_TIMESTAMP_NS, MAX_TIMESTAMP_NS
 
 DEFAULT_ADJUSTMENT_REASON = 'manual visual synchronization'
 
@@ -32,140 +32,31 @@ class ScopeError(AdjustmentError):
     """Invalid or ambiguous adjustment scope."""
 
 
-class StereoLockedError(AdjustmentError):
-    """A single eye of a hardware-synchronised stereo group was targeted."""
-
-
 class AlignmentStage:
-    """The two manual-alignment stages used by the workbench."""
-
     CAMERA = 'camera'
-    ROBOT = 'robot'
-    ALL = (CAMERA, ROBOT)
 
 
 class AdjustmentScope:
-    STREAM = 'stream'
     STEREO_GROUP = 'stereo_group'
-    SOURCE_GROUP = 'source_group'
-    WRIST_GROUP = 'wrist_group'
-    CAMERA_GROUP = 'camera_group'
-    ALL = (STREAM, STEREO_GROUP, SOURCE_GROUP, WRIST_GROUP, CAMERA_GROUP)
 
 
 def calculate_offset(auto_timestamp_ns: int,
                      target_robot_timestamp_ns: int) -> int:
     """``delta = target - auto`` (positive = move into the future)."""
-    if not isinstance(auto_timestamp_ns, int) or not isinstance(
-            target_robot_timestamp_ns, int):
+    if type(auto_timestamp_ns) is not int or type(target_robot_timestamp_ns) is not int:
         raise AdjustmentError('timestamps must be integer nanoseconds')
-    return int(target_robot_timestamp_ns) - int(auto_timestamp_ns)
-
-
-@dataclass(frozen=True)
-class ScopeResolution:
-    """Streams affected by an adjustment scope."""
-
-    scope: str
-    stream_ids: tuple[str, ...]
-    group_id: str | None = None
-    stereo_sync_broken: bool = False
-    warnings: tuple[str, ...] = ()
-
-
-def resolve_scope(manifest: SessionManifest, scope: str, *,
-                  stream_id: str | None = None,
-                  group_id: str | None = None,
-                  allow_individual_stereo_adjustment: bool = False
-                  ) -> ScopeResolution:
-    """Resolve an adjustment scope to the complete set of affected streams.
-
-    Stereo rules (plan section 6.2): both eyes move together by default; a
-    single-eye adjustment must be explicitly unlocked and is flagged.
-    ``wrist_group`` moves both simultaneously triggered wrists in stage one;
-    ``camera_group`` moves every image as one rigid group for stage two.
-    """
-    if scope not in AdjustmentScope.ALL:
-        raise ScopeError(f'unknown scope {scope!r}; expected one of '
-                         f'{list(AdjustmentScope.ALL)}')
-    warnings: list[str] = []
-
-    if scope == AdjustmentScope.STREAM:
-        if not stream_id:
-            raise ScopeError('scope=stream requires stream_id')
-        spec = manifest.require(stream_id)
-        if spec.stereo_group:
-            siblings = [s for s in manifest.stereo_groups().get(
-                spec.stereo_group, ()) if s.stream_id != spec.stream_id]
-            if siblings and not allow_individual_stereo_adjustment:
-                raise StereoLockedError(
-                    f'{spec.stream_id} belongs to stereo_group '
-                    f'{spec.stereo_group!r} ({len(siblings) + 1} streams); '
-                    'adjust the group or explicitly unlock individual stereo '
-                    'adjustment')
-            if siblings:
-                warnings.append(
-                    f'stereo_sync_broken: only {spec.stream_id} is adjusted; '
-                    f'partner(s) {[s.stream_id for s in siblings]} keep their '
-                    'offset')
-                return ScopeResolution(scope, (spec.stream_id,),
-                                      stereo_sync_broken=True,
-                                      warnings=tuple(warnings))
-        return ScopeResolution(scope, (spec.stream_id,))
-
-    if scope == AdjustmentScope.WRIST_GROUP:
-        members = tuple(s.stream_id for s in manifest.streams_of_role('wrist'))
-        if len(members) < 2:
-            raise ScopeError(
-                'wrist_group requires at least two wrist streams; '
-                f'found {list(members)}')
-        return ScopeResolution(scope, members)
-
-    if scope == AdjustmentScope.CAMERA_GROUP:
-        members = tuple(s.stream_id for s in manifest.image_streams)
-        if not members:
-            raise ScopeError('camera_group requires at least one image stream')
-        return ScopeResolution(scope, members)
-
-    if not group_id:
-        raise ScopeError(f'scope={scope} requires group_id')
-    if scope == AdjustmentScope.STEREO_GROUP:
-        groups = manifest.stereo_groups()
-        if group_id not in groups:
-            raise ScopeError(
-                f'no stereo_group {group_id!r} in manifest '
-                f'(known: {sorted(groups)})')
-        members = groups[group_id]
-        if len(members) < 2:
-            warnings.append(
-                f'incomplete_stereo: group {group_id!r} has '
-                f'{len(members)} stream(s)')
-        return ScopeResolution(scope,
-                               tuple(s.stream_id for s in members),
-                               group_id=group_id,
-                               warnings=tuple(warnings))
-
-    groups = manifest.source_groups()
-    if group_id not in groups:
-        raise ScopeError(
-            f'no source_group {group_id!r} in manifest '
-            f'(known: {sorted(groups)})')
-    members = groups[group_id]
-    if len(members) < 2:
-        warnings.append(
-            f'source_group {group_id!r} has {len(members)} stream(s)')
-    return ScopeResolution(scope, tuple(s.stream_id for s in members),
-                           group_id=group_id, warnings=tuple(warnings))
+    if any(not MIN_TIMESTAMP_NS <= value <= MAX_TIMESTAMP_NS
+           for value in (auto_timestamp_ns, target_robot_timestamp_ns)):
+        raise AdjustmentError('timestamp is outside the signed 64-bit nanosecond range')
+    offset = target_robot_timestamp_ns - auto_timestamp_ns
+    if not MIN_TIMESTAMP_NS <= offset <= MAX_TIMESTAMP_NS:
+        raise AdjustmentError('adjustment is outside the signed 64-bit nanosecond range')
+    return offset
 
 
 @dataclass(frozen=True)
 class ManualAdjustment:
-    """One versioned adjustment in the camera or robot alignment stage.
-
-    ``target_robot_timestamp_ns`` keeps its original name for schema
-    compatibility.  In the camera stage it contains the target timestamp on
-    the endoscope-anchor timeline instead.
-    """
+    """A shared endoscope offset relative to the fixed wrist-pair timeline."""
 
     scope: str
     stream_ids: tuple[str, ...]
@@ -181,8 +72,7 @@ class ManualAdjustment:
     created_by: str = ''
     created_at: str = ''
     schema_version: int = 1
-    stereo_sync_broken: bool = False
-    stage: str = AlignmentStage.ROBOT
+    stage: str = AlignmentStage.CAMERA
 
     def override_reason(self, explicit: str) -> str:
         reason = self.reason.strip()
@@ -192,31 +82,12 @@ class ManualAdjustment:
         if self.schema_version != 1:
             raise AdjustmentError(
                 f'unsupported adjustment schema_version {self.schema_version!r}')
-        if self.scope not in AdjustmentScope.ALL:
-            raise AdjustmentError(f'unknown scope {self.scope!r}')
-        if self.stage not in AlignmentStage.ALL:
-            raise AdjustmentError(f'unknown alignment stage {self.stage!r}')
-        if self.stage == AlignmentStage.CAMERA and self.scope != AdjustmentScope.WRIST_GROUP:
-            raise AdjustmentError('camera-stage adjustment requires scope=wrist_group')
-        if self.scope == AdjustmentScope.WRIST_GROUP \
-                and self.stage != AlignmentStage.CAMERA:
-            raise AdjustmentError('scope=wrist_group requires stage=camera')
-        if self.scope == AdjustmentScope.CAMERA_GROUP and self.stage != AlignmentStage.ROBOT:
-            raise AdjustmentError('scope=camera_group requires stage=robot')
-        if not isinstance(self.stream_ids, tuple):
-            object.__setattr__(self, 'stream_ids', tuple(self.stream_ids))
-        if not self.stream_ids:
-            raise AdjustmentError('stream_ids must not be empty')
-        if len(set(self.stream_ids)) != len(self.stream_ids):
-            raise AdjustmentError('stream_ids contains duplicates')
+        if self.scope != AdjustmentScope.STEREO_GROUP or self.stage != AlignmentStage.CAMERA:
+            raise ScopeError('manual alignment only permits a shared endoscope offset')
+        if len(self.stream_ids) != 2 or len(set(self.stream_ids)) != 2 or not self.group_id:
+            raise ScopeError('manual alignment requires two endoscope streams in one stereo group')
         if self.anchor_stream_id not in self.stream_ids:
-            raise AdjustmentError(
-                f'anchor_stream_id {self.anchor_stream_id!r} is not one of '
-                f'stream_ids {list(self.stream_ids)}')
-        if self.scope == AdjustmentScope.STEREO_GROUP and not self.group_id:
-            raise AdjustmentError('scope=stereo_group requires group_id')
-        if self.scope == AdjustmentScope.SOURCE_GROUP and not self.group_id:
-            raise AdjustmentError('scope=source_group requires group_id')
+            raise ScopeError('the adjustment sample must belong to the endoscope pair')
         expected = calculate_offset(self.auto_timestamp_ns,
                                     self.target_robot_timestamp_ns)
         if self.delta_ns != expected:
@@ -238,11 +109,7 @@ class ManualAdjustment:
                group_id: str | None = None,
                reason: str = DEFAULT_ADJUSTMENT_REASON,
                created_by: str = '', created_at: str | None = None,
-               stereo_sync_broken: bool = False,
-               stage: str = AlignmentStage.ROBOT) -> 'ManualAdjustment':
-        if stage == AlignmentStage.CAMERA and scope != AdjustmentScope.WRIST_GROUP:
-            raise AdjustmentError(
-                'new camera-stage adjustments require scope=wrist_group')
+               stage: str = AlignmentStage.CAMERA) -> 'ManualAdjustment':
         return cls(
             scope=scope,
             stream_ids=tuple(stream_ids),
@@ -259,7 +126,6 @@ class ManualAdjustment:
             created_by=created_by,
             created_at=created_at or datetime.now().astimezone().isoformat(
                 timespec='seconds'),
-            stereo_sync_broken=stereo_sync_broken,
             stage=stage,
         )
 
@@ -267,23 +133,8 @@ class ManualAdjustment:
     def delta_ms(self) -> float:
         return self.delta_ns / 1_000_000
 
-    def offsets(self, previous: dict[str, int] | None = None
-                ) -> dict[str, int]:
-        """Final absolute offsets after applying this adjustment.
-
-        Stage two replaces only the common robot offset.  The relative camera
-        offsets calibrated in stage one are preserved for every image stream.
-        """
-        out = dict(previous or {})
-        if self.scope == AdjustmentScope.CAMERA_GROUP:
-            old_common = int(out.get(self.anchor_stream_id, 0))
-            for stream_id in self.stream_ids:
-                relative = int(out.get(stream_id, old_common)) - old_common
-                out[stream_id] = self.delta_ns + relative
-        else:
-            for stream_id in self.stream_ids:
-                out[stream_id] = self.delta_ns
-        return out
+    def offsets(self) -> dict[str, int]:
+        return dict.fromkeys(self.stream_ids, self.delta_ns)
 
     # -- serialisation ----------------------------------------------------
     def to_dict(self) -> dict[str, Any]:
@@ -305,7 +156,6 @@ class ManualAdjustment:
             'reason': self.reason,
             'created_by': self.created_by,
             'created_at': self.created_at,
-            'stereo_sync_broken': bool(self.stereo_sync_broken),
         }
 
     @classmethod
@@ -326,7 +176,6 @@ class ManualAdjustment:
             created_by=str(data.get('created_by', '')),
             created_at=str(data.get('created_at', '')),
             schema_version=int(data.get('schema_version', 1)),
-            stereo_sync_broken=bool(data.get('stereo_sync_broken', False)),
             stage=str(data['stage']),
         )
 
@@ -366,48 +215,3 @@ class AdjustmentPreview:
             'can_apply': self.quality.get('ok', False),
             'can_force': self.quality.get('gate', {}).get('can_force', False),
         }
-
-
-def adjustment_from_request(manifest: SessionManifest, *,
-                            base_revision: int,
-                            scope: str,
-                            anchor_stream_id: str,
-                            anchor_sample_id: str,
-                            auto_timestamp_ns: int,
-                            target_robot_timestamp_ns: int,
-                            stream_id: str | None = None,
-                            group_id: str | None = None,
-                            allow_individual_stereo_adjustment: bool = False,
-                            reason: str = DEFAULT_ADJUSTMENT_REASON,
-                            created_by: str = '',
-                            stage: str = AlignmentStage.ROBOT,
-                            ) -> ManualAdjustment:
-    """Resolve scope and build an adjustment from an API/CLI request."""
-    resolution = resolve_scope(
-        manifest, scope, stream_id=stream_id or anchor_stream_id,
-        group_id=group_id,
-        allow_individual_stereo_adjustment=allow_individual_stereo_adjustment)
-    if anchor_stream_id not in resolution.stream_ids:
-        raise ScopeError(
-            f'anchor stream {anchor_stream_id!r} is not affected by scope '
-            f'{scope!r} ({list(resolution.stream_ids)})')
-    return ManualAdjustment.create(
-        scope=scope,
-        stream_ids=resolution.stream_ids,
-        anchor_stream_id=anchor_stream_id,
-        anchor_sample_id=anchor_sample_id,
-        auto_timestamp_ns=auto_timestamp_ns,
-        target_robot_timestamp_ns=target_robot_timestamp_ns,
-        base_revision=base_revision,
-        group_id=resolution.group_id or group_id,
-        reason=reason,
-        created_by=created_by,
-        stereo_sync_broken=resolution.stereo_sync_broken,
-        stage=stage,
-    )
-
-
-def scope_for_stream(spec: StreamSpec) -> str:
-    """Default scope for a stream: stereo group when paired, else stream."""
-    return AdjustmentScope.STEREO_GROUP if spec.stereo_group \
-        else AdjustmentScope.STREAM

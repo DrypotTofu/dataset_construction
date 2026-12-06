@@ -17,6 +17,14 @@ class VocabularyNode:
     instructions: tuple[str, ...] = ()
     subtasks: tuple['VocabularyNode', ...] = ()
     instruction_ids: tuple[str, ...] = ()
+    description_zh: str = ''
+    description_en: str = ''
+    start_boundary_zh: str = ''
+    start_boundary_en: str = ''
+    end_boundary_zh: str = ''
+    end_boundary_en: str = ''
+    initial_conditions_zh: str = ''
+    initial_conditions_en: str = ''
 
     def instruction_id(self, index: int) -> str:
         return self.instruction_ids[index]
@@ -24,6 +32,11 @@ class VocabularyNode:
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {'id': self.id, 'label_zh': self.label_zh,
                                 'label_en': self.label_en}
+        for key in ('description_zh', 'description_en', 'start_boundary_zh',
+                    'start_boundary_en', 'end_boundary_zh', 'end_boundary_en',
+                    'initial_conditions_zh', 'initial_conditions_en'):
+            if getattr(self, key):
+                data[key] = getattr(self, key)
         if self.instructions:
             data['instructions'] = [{'id': key, 'text': text} for key, text in
                                     zip(self.instruction_ids, self.instructions)]
@@ -142,6 +155,13 @@ def _required_text(data: dict[str, Any], key: str, field: str) -> str:
     return value
 
 
+def _optional_text(data: dict[str, Any], key: str, field: str) -> str:
+    """Return a trimmed non-empty string, or '' when the key is absent."""
+    if key not in data:
+        return ''
+    return _required_text(data, key, f'{field}.{key}')
+
+
 def _entries(value: Any, field: str, *, allow_empty: bool = False) -> list:
     if not isinstance(value, list) or (not value and not allow_empty):
         raise VocabularyError(f'{field}: expected a list' + ('' if allow_empty else ' with entries'))
@@ -165,10 +185,15 @@ def _formal_node(data: dict[str, Any], field: str, *, task: bool = False) -> Voc
     if not task and 'subtasks' in data:
         raise VocabularyError(f'{field}.subtasks: only tasks can define subtasks')
     children = _entries(data.get('subtasks', []), f'{field}.subtasks', allow_empty=True)
-    return VocabularyNode(key, str(data.get('label_zh', '')), str(data.get('label_en', '')),
-                          tuple(instructions),
-                          tuple(_formal_node(item, f'{field}.subtasks[{i}]')
-                                for i, item in enumerate(children)), tuple(ids))
+    return VocabularyNode(
+        key, str(data.get('label_zh', '')), str(data.get('label_en', '')),
+        tuple(instructions),
+        tuple(_formal_node(item, f'{field}.subtasks[{i}]')
+              for i, item in enumerate(children)), tuple(ids),
+        **{name: _optional_text(data, name, field)
+           for name in ('description_zh', 'description_en', 'start_boundary_zh',
+                        'start_boundary_en', 'end_boundary_zh', 'end_boundary_en',
+                        'initial_conditions_zh', 'initial_conditions_en')})
 
 
 def _normalise_path(path: str | Iterable[str] | None) -> list[str] | None:

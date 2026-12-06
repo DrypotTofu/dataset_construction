@@ -22,6 +22,8 @@ from typing import Any, Iterable, Sequence
 NS_PER_MS = 1_000_000
 NS_PER_S = 1_000_000_000
 NS_PER_US = 1_000
+MIN_TIMESTAMP_NS = -(1 << 63)
+MAX_TIMESTAMP_NS = (1 << 63) - 1
 
 
 class TimelineError(ValueError):

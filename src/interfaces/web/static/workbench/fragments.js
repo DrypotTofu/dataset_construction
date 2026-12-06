@@ -39,6 +39,9 @@
       this.undo = [];
       this.redo = [];
       this.selected = null;
+      this.splitPoints = null;
+      this.demonstrationOpen = false;
+      this.eventName = '';
       this.subtask = this.task?.subtasks?.[0]?.id;
       this.exclusionReason = '人工排除';
       this.snapEnabled = true;
@@ -49,7 +52,8 @@
     }
 
     get dirty() {
-      return this.migrate || JSON.stringify(this.document) !== JSON.stringify(this.baseline);
+      return this.splitPoints !== null || this.migrate ||
+        JSON.stringify(this.document) !== JSON.stringify(this.baseline);
     }
 
     get task() {
@@ -93,7 +97,7 @@
     }
 
     history(from, to) {
-      if (!from.length) return;
+      if (this.splitPoints !== null || !from.length) return;
       to.push(structuredClone(this.document));
       this.document = from.pop();
       this.selected = null;
@@ -111,11 +115,7 @@
     candidates() {
       const doc = this.document;
       const trim = this.span(doc.trim);
-      const spans = retainedSpans(
-        trim,
-        doc.kept_ranges.map((item) => this.span(item)),
-        doc.excluded_ranges.map((item) => this.span(item)),
-      );
+      const spans = this.retained();
       return spans.map(([start, end]) => {
         const samples = Math.max(0, end - start - this.spec.chunk_steps);
         const seconds = Number(BigInt(this.bounds[end]) - BigInt(this.bounds[start])) / 1e9;
@@ -139,6 +139,76 @@
             samples > 0 && ((samples - 1) / this.spec.fps) * 1e9 >= this.spec.min_duration_ns,
         };
       });
+    }
+
+    retained() {
+      return retainedSpans(this.span(this.document.trim),
+        this.document.kept_ranges.map((item) => this.span(item)),
+        this.document.excluded_ranges.map((item) => this.span(item)));
+    }
+
+    beginSplit() {
+      const subtasks = this.task?.subtasks || [];
+      const spans = this.retained();
+      if (!subtasks.length || subtasks.some((subtask) => !subtask.instructions?.length))
+        return this.api.message('请先选择含固定指令的 Task');
+      if (spans.length !== 1)
+        return this.api.message('按顺序分割需要连续的保留范围。当前范围请用手工区间标注。');
+      const [start, end] = spans[0];
+      if (end - start < subtasks.length)
+        return this.api.message('保留帧数少于子任务数，请使用手工区间标注。');
+      const points = [];
+      let previous = start;
+      for (const [i, item] of this.document.segments.entries()) {
+        const [lo, hi] = this.span(item);
+        if (i >= subtasks.length - 1 || item.subtask_id !== subtasks[i].id ||
+            lo !== previous || hi > end - (subtasks.length - i - 1)) break;
+        points.push(hi);
+        previous = hi;
+      }
+      this.splitPoints = points;
+      this.selected = null;
+      this.api.message('');
+      this.api.render();
+    }
+
+    splitLimits(index) {
+      const [start, end] = this.retained()[0];
+      const previous = this.splitPoints[index - 1] ?? start;
+      const next = this.splitPoints[index + 1] ?? end - (this.task.subtasks.length - index - 2);
+      return [previous + 1, next - 1];
+    }
+
+    setSplitPoint(index, row) {
+      const [min, max] = this.splitLimits(index);
+      if (!Number.isInteger(row) || row < min || row > max)
+        return this.api.message('分割点必须按顺序排列，并为每个子任务至少保留一帧。');
+      this.splitPoints[index] = row;
+      this.api.message('');
+      this.api.render();
+    }
+
+    finishSplit() {
+      const subtasks = this.task.subtasks;
+      if (this.splitPoints.length !== subtasks.length - 1) return;
+      const [start, end] = this.retained()[0];
+      const edges = [start, ...this.splitPoints, end];
+      const existing = new Map(this.document.segments.map((item) => [
+        JSON.stringify([item.subtask_id, item.start_ns, item.end_ns]), item,
+      ]));
+      const next = subtasks.map((subtask, i) => {
+        const bounds = range(this.bounds, edges[i], edges[i + 1]);
+        const match = existing.get(JSON.stringify([subtask.id, bounds.start_ns, bounds.end_ns]));
+        const instruction = subtask.instructions[0];
+        return match || {...bounds, segment_id: crypto.randomUUID(), subtask_id: subtask.id,
+          instruction_id: instruction.id, instruction: instruction.text};
+      });
+      if (this.document.segments.some((item) => !next.includes(item)) &&
+          !confirm('生成区间将替换边界或任务不同的已有片段，包括这些片段的恢复标记和结果。继续？')) return;
+      this.splitPoints = null;
+      this.selected = null;
+      this.api.message('已生成 ' + next.length + ' 个子任务区间。');
+      this.change((doc) => { doc.segments = next; });
     }
 
     update(type, index, start, end, text) {
@@ -173,14 +243,22 @@
           doc.exclusion_reasons[reasonKey(spans)] = reason;
           if (previous) doc[field][index] = spans;
           else doc[field].push(spans);
+          this.selected = {type: 'exclude', id: reasonKey(spans), start, end};
         });
       } else {
         const node = this.task?.subtasks?.find((item) => item.id === this.subtask);
-        const instruction = node?.instructions[0];
+        const instruction = node?.instructions?.[0];
         if (!previous && !instruction) return this.api.message('请先选择 Subtask');
+        if (previous?.recovery_start_ns != null) {
+          const row = this.index(previous.recovery_start_ns);
+          if (row < start || row >= end)
+            return this.api.message('区间必须包含已标注的恢复开始帧，请先调整或移除该标记。');
+        }
         this.change((doc) => {
-          if (previous) Object.assign(doc[field][index], spans);
-          else
+          if (previous) {
+            if (previous.end_ns !== spans.end_ns) delete previous.outcome;
+            Object.assign(previous, spans);
+          } else {
             doc[field].push({
               ...spans,
               segment_id: crypto.randomUUID(),
@@ -188,6 +266,9 @@
               instruction_id: instruction.id,
               instruction: instruction.text,
             });
+          }
+          const item = previous || doc[field].at(-1);
+          this.selected = {type: 'segment', id: item.segment_id, start, end};
         });
       }
     }
@@ -199,11 +280,18 @@
       const [start, end] = this.span(segment);
       if (row <= start || row >= end) return this.api.message('请将播放头移至 Subtask 内部');
       this.change((doc) => {
-        doc.segments.push({
+        const right = {
           ...segment,
           start_ns: this.bounds[row],
           segment_id: crypto.randomUUID(),
-        });
+        };
+        if (segment.recovery_start_ns != null) {
+          const side = this.index(segment.recovery_start_ns) < row ? right : segment;
+          delete side.recovery_start_ns;
+          side.corrective = false;
+        }
+        delete segment.outcome;
+        doc.segments.push(right);
         segment.end_ns = this.bounds[row];
         this.selected = { ...this.selected, start, end: row };
       });
@@ -215,6 +303,11 @@
       if (!this.canMerge(a, b)) return;
       this.change((doc) => {
         a.end_ns = b.end_ns;
+        a.corrective = !!(a.corrective || b.corrective);
+        if (b.recovery_start_ns != null) a.recovery_start_ns = b.recovery_start_ns;
+        if (b.outcome) a.outcome = b.outcome;
+        else delete a.outcome;
+        this.selected = {...this.selected, end: this.index(a.end_ns)};
         doc.segments.splice(index + 1, 1);
       });
     }
@@ -224,6 +317,7 @@
         a &&
         b &&
         a.end_ns === b.start_ns &&
+        (a.recovery_start_ns == null || b.recovery_start_ns == null) &&
         a.subtask_id === b.subtask_id &&
         a.instruction_id === b.instruction_id
       );
@@ -234,6 +328,22 @@
       for (const playhead of this.playheads || [this.playhead]) {
         if (playhead) playhead.style.left = position;
       }
+    }
+
+    pickSegment(item, seek = false) {
+      const [start, end] = this.span(item);
+      this.selected = { type: 'segment', id: item.segment_id, start, end };
+      this.subtask = item.subtask_id;
+      if (seek) this.api.seek(start);
+      this.api.render();
+    }
+
+    markRecovery(segment) {
+      const row = this.api.row();
+      const [start, end] = this.span(segment);
+      if (row < start || row >= end || !this.retained().some(([a, b]) => a <= row && row < b))
+        return this.api.message('请将播放头移至选中子任务的保留范围内。');
+      this.change(() => { segment.recovery_start_ns = this.bounds[row]; });
     }
 
     renderVocabulary(container) {
@@ -276,6 +386,7 @@
             return;
           }
           this.subtask = next.subtasks?.[0]?.id;
+          this.selected = null;
           this.change((doc) => {
             doc.task = {
               task_id: key,
@@ -298,6 +409,7 @@
             );
         },
       );
+      vocabulary.disabled = field.disabled = instruction.disabled = this.splitPoints !== null;
       container.append(
         actions(
           label('词表', vocabulary),
@@ -339,13 +451,13 @@
       }
     }
 
-    render(container, streams) {
+    render(container) {
       const { el, button, actions, label } = this.api;
       const cleaning = this.mode === 'clean';
       if (!cleaning) this.renderVocabulary(container);
       const controls = actions(
-        button('撤销', () => this.history(this.undo, this.redo), !this.undo.length),
-        button('重做', () => this.history(this.redo, this.undo), !this.redo.length),
+        button('撤销', () => this.history(this.undo, this.redo), !this.undo.length || this.splitPoints !== null),
+        button('重做', () => this.history(this.redo, this.undo), !this.redo.length || this.splitPoints !== null),
       );
       const zoom = el('input');
       Object.assign(zoom, { type: 'range', min: 1, max: 12, value: this.zoom });
@@ -355,7 +467,7 @@
       };
       controls.append(label('缩放', zoom));
       container.append(controls);
-      this.renderLanes(container, streams);
+      this.renderLanes(container);
       this.renderActions(container);
       this.paintPlayhead(this.api.row());
       if (cleaning) {
@@ -366,6 +478,15 @@
           ),
         );
         return;
+      }
+      if (this.spec.episode_granularity === 'subtask') {
+        const minFrames = this.spec.chunk_steps + 1;
+        const retained = this.retained();
+        const short = this.document.segments.filter((item) =>
+          !retained.some((part) => overlap(part, this.span(item)) >= minFrames));
+        if (short.length) container.append(el('p',
+          `按子任务生成样本时，有 ${short.length} 个区间不足 ${minFrames} 帧连续保留数据，将被跳过。标注可正常保存。`,
+          'workbench-warn'));
       }
       this.renderDemonstration(container);
       const [start, end] = this.span(this.document.trim);
@@ -396,13 +517,14 @@
       }
       if (!list.children.length) list.append(el('p', '当前范围没有可保留的样本'));
       container.append(list);
+      const saveBlocked = this.splitPoints !== null || this.requiresMigration && !this.migrate;
       container.append(
         actions(
-          button('保存标注', () => this.api.save(false), this.requiresMigration && !this.migrate),
+          button('保存标注', () => this.api.save(false), saveBlocked),
           button(
             '保存并进入质量验收',
             () => this.api.save(true),
-            this.requiresMigration && !this.migrate,
+            saveBlocked,
           ),
         ),
       );
@@ -410,10 +532,18 @@
 
     renderDemonstration(container) {
       const { el, button, actions, label, select } = this.api;
-      const fields = actions();
+      const panel = el('details', undefined, 'workbench-demonstration');
+      panel.open = this.demonstrationOpen;
+      panel.ontoggle = () => {
+        if (panel.isConnected) this.demonstrationOpen = panel.open;
+      };
+      panel.append(el('summary', '整段示范记录（可选）'));
+      const fields = el('div', undefined, 'workbench-demonstration-fields');
+      const standard = this.task?.initial_conditions_zh || this.task?.initial_conditions_en || '';
+      if (standard) panel.append(el('p', '标准初始条件 · ' + standard, 'workbench-track-help'));
       for (const [key, title, placeholder] of [
-        ['initial_state', '初始状态', '例如哪只臂持针、线尾是否可见'],
-        ['notes', '结果与恢复备注', '记录验收依据、漏抓、滑脱或重新抓取'],
+        ['initial_state', '起始状态差异', '例如开始时针已由左手持稳'],
+        ['notes', '整段示范备注', '例如最终线结松脱，整段任务未完成'],
       ]) {
         const field = el('textarea');
         field.rows = 2;
@@ -438,10 +568,10 @@
       }
       fields.append(
         label(
-          '任务结果',
+          '整段任务结果',
           select(
             [
-              ['unknown', '待复核'],
+              ['unknown', '未判定'],
               ['success', '成功'],
               ['failure', '失败'],
             ],
@@ -454,42 +584,42 @@
           ),
         ),
       );
+      panel.append(fields);
       const eventLabel = el('input');
-      eventLabel.placeholder = '例如针尖穿出、拉线完成、收紧第 1 结';
+      eventLabel.placeholder = '例如最终线结收紧';
+      eventLabel.value = this.eventName;
+      eventLabel.oninput = () => { this.eventName = eventLabel.value; };
       const events = this.document.events || [];
-      fields.append(
-        label('事件名称', eventLabel),
-        button('在播放头添加关键事件', () => {
+      panel.append(
+        el('p', '关键事件用于记录整段示范中值得回看的某一帧。将播放头移到该帧，再填写名称。', 'workbench-track-help'),
+        actions(label('关键事件名称', eventLabel), button('标记当前帧', () => {
           const name = eventLabel.value.trim(),
             row = this.api.row();
           if (!name) return this.api.message('请输入关键事件名称');
-          const retained = retainedSpans(
-            this.span(this.document.trim),
-            this.document.kept_ranges.map((item) => this.span(item)),
-            this.document.excluded_ranges.map((item) => this.span(item)),
-          );
+          const retained = this.retained();
           if (!retained.some(([start, end]) => start <= row && row < end)) {
             return this.api.message('关键事件必须位于保留范围内');
           }
+          this.eventName = '';
           this.change((doc) => {
             doc.events = [...events, { timestamp_ns: this.bounds[row], label: name }];
             doc.events.sort((a, b) => this.index(a.timestamp_ns) - this.index(b.timestamp_ns));
           });
-        }),
+        })),
       );
-      container.append(fields);
       for (const [i, event] of events.entries()) {
         const row = this.index(event.timestamp_ns);
-        container.append(
+        panel.append(
           actions(
             button(`${this.api.time(row)} · ${event.label}`, () => this.api.seek(row)),
             button('删除事件', () => this.change((doc) => doc.events.splice(i, 1))),
           ),
         );
       }
+      container.append(panel);
     }
 
-    renderLanes(container, streams) {
+    renderLanes(container) {
       const { el, button } = this.api;
       const scroll = el('div', undefined, 'workbench-lane-scroll');
       this.lanes = el('div', undefined, 'workbench-lanes');
@@ -520,14 +650,19 @@
         return item;
       };
       const clock = lane('参考时间');
-      clock.onpointerdown = (e) => this.api.seek(this.pointerRow(clock, e));
-      if (this.mode !== 'clean') {
-        for (const name of [...streams.map((stream) => stream.id), '机器人参考']) {
-          const line = lane(name);
-          fill(line, 0, this.last, '锁定', 'locked', () => {});
-          line.onpointerdown = (e) => this.api.seek(this.pointerRow(line, e));
-        }
-      }
+      clock.onpointerdown = (e) => {
+        if (e.button !== 0) return;
+        clock.setPointerCapture(e.pointerId);
+        clock.onpointermove = (move) =>
+          this.api.seek(this.snapRow(clock, move, this.pointerRow(clock, move), 'seek'));
+        const release = () => {
+          clock.onpointermove = clock.onpointerup = clock.onpointercancel = null;
+          this.clearSnap();
+        };
+        clock.onpointerup = release;
+        clock.onpointercancel = release;
+        this.api.seek(this.snapRow(clock, e, this.pointerRow(clock, e), 'seek'));
+      };
       const trim = lane('任务范围');
       const [lo, hi] = this.span(this.document.trim);
       const clip = fill(
@@ -563,7 +698,7 @@
         );
       }
       for (const [type, title, field, active] of [
-        ...(this.mode === 'language' ? [['segment', 'Subtask', 'segments', true]] : []),
+        ...(this.mode === 'language' ? [['segment', 'Subtask', 'segments', this.splitPoints === null]] : []),
         ['exclude', '排除区间', 'excluded_ranges', this.mode === 'clean'],
       ]) {
         const line = lane(title);
@@ -580,8 +715,8 @@
             text,
             type,
             () => {
+              if (type === 'segment') return this.pickSegment(item);
               this.selected = { type, id, start, end };
-              if (type === 'segment') this.subtask = item.subtask_id;
               this.api.render();
             },
             this.selected?.id === id,
@@ -610,6 +745,34 @@
               type,
             );
           };
+      }
+      if (this.splitPoints !== null) {
+        const line = lane('分割点');
+        for (const [i, row] of this.splitPoints.entries()) {
+          const marker = this.timelineMarker(line, row, String(i + 1), () => this.api.seek(row));
+          marker.title = `分割点 ${i + 1} · ${this.api.time(row)}`;
+          marker.onpointerdown = (event) => {
+            const [min, max] = this.splitLimits(i);
+            const clamp = (position) => Math.max(min, Math.min(max, position));
+            this.drag(marker, event, (position, moved) => {
+              if (moved) this.setSplitPoint(i, clamp(position));
+            }, (ghost, position) => {
+              ghost.style.left = (100 * clamp(position) / this.last) + '%';
+            }, 'split-marker', line);
+          };
+        }
+      } else if (this.mode === 'language') {
+        const marked = this.document.segments.filter((item) => item.recovery_start_ns != null);
+        if (marked.length) {
+          const line = lane('恢复开始');
+          for (const item of marked) {
+            const row = this.index(item.recovery_start_ns);
+            this.timelineMarker(line, row, '恢复', () => {
+              this.api.seek(row);
+              this.pickSegment(item);
+            }).title = this.api.time(row);
+          }
+        }
       }
       this.playheads = [...this.lanes.querySelectorAll('.workbench-line')].map((line) => {
         const cursor = el('span', undefined, 'workbench-cursor');
@@ -655,7 +818,6 @@
           event,
           (row, moved, pointerEvent) => {
             if (moved) {
-              this.selected = null;
               const next = calculate(row, pointerEvent);
               this.clearSnap();
               this.update(type, index, ...next);
@@ -666,6 +828,14 @@
           line,
         );
       };
+    }
+
+    timelineMarker(line, row, title, click) {
+      const marker = this.api.button(title, click);
+      marker.className = 'workbench-interval split-marker';
+      marker.style.left = (100 * row / this.last) + '%';
+      line.append(marker);
+      return marker;
     }
 
     pointerRow(line, event) {
@@ -809,7 +979,9 @@
       const help =
         this.mode === 'clean'
           ? '拖动任务范围的两端去掉片头和片尾。切掉的范围会同步从四路视频与机器人状态中排除。'
-          : '选择 Subtask 后，在其轨道空白处直接拖动创建；单击片段可选中并修改指令、切割或合并。';
+          : this.splitPoints !== null
+            ? '逐个把播放头移到下一个子任务的第一帧，再添加分割点。拖动已标点可以调整边界。'
+            : '可以按词表顺序打分割点，也可以在 Subtask 轨道拖动创建区间。选择区间可填写结果和恢复标记。';
       container.append(
         el('p', help + ' 靠近参考线自动吸附，按住 Alt 可临时关闭。', 'workbench-track-help'),
       );
@@ -869,73 +1041,139 @@
           }
           controls.append(suggestions);
         }
+      } else if (this.splitPoints !== null) {
+        const subtasks = this.task.subtasks;
+        const count = this.splitPoints.length;
+        const required = subtasks.length - 1;
+        const next = subtasks[count + 1];
+        controls.append(
+          el('span', `分割点 ${count}/${required}` + (next ? ` · 下一步 ${next.label_zh || next.label_en || next.id}` : '')),
+          button('在播放头添加分割点', () => this.setSplitPoint(count, this.api.row()), count === required),
+          button('删除最后一个分割点', () => { this.splitPoints.pop(); this.api.render(); }, !count),
+          button('生成子任务区间', () => this.finishSplit(), count !== required),
+          button('退出分割点模式', () => {
+            this.splitPoints = null;
+            this.api.message('');
+            this.api.render();
+          }),
+        );
       } else {
         const subtasks = this.task?.subtasks || [];
-        controls.append(
-          label(
-            '新建区间的 Subtask',
-            select(
-              subtasks.map((sub) => [sub.id, sub.label_en || sub.label_zh || sub.id]),
-              this.subtask,
-              '选择类型',
-              (value) => {
-                this.subtask = value;
-                this.api.render();
-              },
-            ),
-          ),
+        const create = select(
+          subtasks.map((sub) => [sub.id, sub.label_zh || sub.label_en || sub.id]),
+          this.subtask,
+          '选择子任务',
+          (value) => {
+            this.subtask = value;
+            if (this.selected?.type === 'segment') this.selected = null;
+            this.api.render();
+            this.creationSelect.focus({ preventScroll: true });
+          },
         );
-        const index = this.document.segments.findIndex(
-          (item) => item.segment_id === this.selected?.id,
-        );
-        const segment = this.document.segments[index];
-        if (segment) {
-          const corrective = el('input');
-          corrective.type = 'checkbox';
-          corrective.checked = !!segment.corrective;
-          corrective.onchange = () =>
-            this.change(() => {
-              segment.corrective = corrective.checked;
-            });
-          const node = subtasks.find((item) => item.id === segment.subtask_id);
-          controls.append(
-            label('纠正或恢复动作', corrective),
-            label(
-              '固定指令',
-              select(
-                (node?.instructions || []).map((item) => [item.id, item.text]),
-                segment.instruction_id,
-                '选择指令',
-                (id) => {
-                  const item = node?.instructions.find((entry) => entry.id === id);
-                  if (item)
-                    this.change(() =>
-                      Object.assign(segment, { instruction_id: id, instruction: item.text }),
-                    );
-                },
-              ),
-            ),
-            button('在播放头切割', () => this.cut()),
-            button(
-              '与下一段合并',
-              () => this.merge(index),
-              !this.canMerge(segment, this.document.segments[index + 1]),
-            ),
-            button('删除语言标注', () =>
-              this.change((doc) => {
-                doc.segments.splice(index, 1);
-                this.selected = null;
-              }),
-            ),
-          );
-        }
+        create.disabled = !subtasks.length;
+        this.creationSelect = create;
+        const creationField = label('手工新建子任务', create);
+        creationField.className = 'workbench-subtask-create';
+        controls.append(button('按顺序分割', () => this.beginSplit(), !subtasks.length), creationField);
       }
-      if (this.selected)
+      if (this.selected && this.selected.type !== 'segment')
         controls.append(
           button('播放选中区间', () => this.api.play(this.selected.start, this.selected.end)),
           el('span', `${this.api.time(this.selected.start)} – ${this.api.time(this.selected.end)}`),
         );
       container.append(controls);
+      if (this.mode === 'language' && this.splitPoints === null) this.renderSubtaskPanel(container);
+    }
+
+    renderSubtaskPanel(container) {
+      const { el, button, select, label } = this.api;
+      const subtasks = new Map((this.task?.subtasks || []).map((item) => [item.id, item]));
+      const segments = this.document.segments;
+      const index = segments.findIndex((item) => item.segment_id === this.selected?.id);
+      const segment = segments[index];
+      const node = subtasks.get(segment?.subtask_id || this.subtask);
+
+      const panel = el('div', undefined, 'workbench-subtask-panel');
+      const reference = el('section', undefined, 'workbench-subtask-ref');
+      const heading = el('h3', node?.label_zh || node?.label_en || node?.id || '词表参考');
+      heading.title = heading.textContent;
+      const guide = el('dl');
+      guide.tabIndex = 0;
+      guide.setAttribute('aria-label', '子任务词表说明');
+      for (const [title, text] of [
+        ['描述', node?.description_zh || node?.description_en],
+        ['开始边界', node?.start_boundary_zh || node?.start_boundary_en],
+        ['结束边界', node?.end_boundary_zh || node?.end_boundary_en],
+      ]) {
+        guide.append(el('dt', title), el('dd', text || '—'));
+      }
+      reference.append(heading, guide);
+
+      const editor = el('section', undefined, 'workbench-subtask-edit');
+      const selection = select(segments.map((item, i) => {
+        const type = subtasks.get(item.subtask_id);
+        return [item.segment_id, `${i + 1}. ${type?.label_zh || type?.label_en || item.subtask_id}`];
+      }), segment?.segment_id, '从列表或时间轴选择区间', (id) => {
+        const item = segments.find((candidate) => candidate.segment_id === id);
+        if (item) {
+          this.pickSegment(item, true);
+          this.segmentSelect.focus({ preventScroll: true });
+        }
+      });
+      selection.disabled = !segments.length;
+      this.segmentSelect = selection;
+      const duration = segment ? this.span(segment) : null;
+      const rangeText = duration
+        ? `${this.api.time(duration[0])} – ${this.api.time(duration[1])} · ${duration[1] - duration[0]} 帧`
+        : '请选择已标注区间';
+      const interval = el('p', rangeText, 'workbench-subtask-status');
+      interval.title = rangeText;
+
+      const instruction = select((node?.instructions || []).map((item) => [item.id, item.text]),
+        segment?.instruction_id, '选择指令', (id) => {
+          const item = node?.instructions?.find((entry) => entry.id === id);
+          if (segment && item)
+            this.change(() => Object.assign(segment, { instruction_id: id, instruction: item.text }));
+        });
+      instruction.disabled = !segment;
+      instruction.title = segment?.instruction || '';
+
+      const outcome = select([['unknown', '未判定'], ['success', '成功'], ['failure', '失败']],
+        segment?.outcome || 'unknown', null, (value) => this.change(() => { segment.outcome = value; }));
+      outcome.disabled = !segment;
+      const corrective = el('input');
+      Object.assign(corrective, { type: 'checkbox', checked: !!segment?.corrective, disabled: !segment });
+      corrective.onchange = () => this.change(() => {
+        segment.corrective = corrective.checked;
+        if (!corrective.checked) delete segment.recovery_start_ns;
+      });
+
+      const flags = el('div', undefined, 'workbench-subtask-flags');
+      flags.append(label('子任务结果', outcome), label('包含错误恢复', corrective));
+      const marker = segment?.recovery_start_ns;
+      const recoveryText = marker == null ? '恢复开始帧未标记' : '恢复开始帧 · ' + this.api.time(this.index(marker));
+      const recovery = el('div', undefined, 'workbench-subtask-recovery');
+      const status = el('p', recoveryText, 'workbench-subtask-status');
+      status.title = recoveryText;
+      recovery.append(
+        button('设为当前帧', () => this.markRecovery(segment), !segment?.corrective),
+        button('定位标记', () => this.api.seek(this.index(marker)), marker == null),
+        button('移除标记', () => this.change(() => { delete segment.recovery_start_ns; }), marker == null),
+      );
+      const tools = el('div', undefined, 'workbench-subtask-tools');
+      tools.append(
+        button('播放区间', () => this.api.play(...duration), !segment),
+        button('在播放头切割', () => this.cut(), !segment),
+        button('与下一段合并', () => this.merge(index), !this.canMerge(segment, segments[index + 1])),
+        button('删除区间', () => this.change((doc) => {
+          doc.segments.splice(index, 1);
+          this.selected = null;
+        }), !segment),
+      );
+      editor.append(label('编辑已标注子任务', selection), interval, label('固定指令', instruction),
+        flags, status, recovery, tools);
+      panel.append(reference, editor);
+      container.append(panel);
     }
   }
 

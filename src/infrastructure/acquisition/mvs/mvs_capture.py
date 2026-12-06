@@ -149,7 +149,8 @@ class ExposureEvents:
 
     def take(self, block: int, image_ticks: int, frequency: int,
              exposure_us: float | None, timeout: float = 0.075, *,
-             frame_period_ticks: int | None = None) -> tuple[int, int, str, int | None]:
+             frame_period_ticks: int | None = None,
+             require_start: bool = False) -> tuple[int, int, str, int | None]:
         """Return the camera's actual end event and the basis for its association."""
         deadline = time.monotonic() + timeout
         tolerance = max(1, frequency // 200_000)  # ±5 µs from image time to ExposureStart
@@ -164,15 +165,18 @@ class ExposureEvents:
                          and event[1] >= image_ticks]
                 if len(exact) > 1:
                     raise ExposureAssociationError(f'Ambiguous ExposureEnd BlockId for frame {block}')
-                if exact:
-                    self._ends.remove(exact[0])
-                    return exact[0][1], exact[0][2], 'block_id', None
-
                 starts = sorted({ticks for _, ticks, _ in self._starts})
-                matches = [ticks for ticks in starts if abs(ticks - image_ticks) <= tolerance]
+                same_block = {ticks for event_block, ticks, _ in self._starts
+                              if exact and event_block == block and ticks < exact[0][1]}
+                matches = sorted(same_block) or [ticks for ticks in starts if abs(ticks - image_ticks) <= tolerance]
                 if len(matches) > 1:
                     raise ExposureAssociationError(f'Ambiguous ExposureStart for frame {block}')
-                if matches and lower is not None:
+                if exact:
+                    start_ticks = matches[0] if matches and matches[0] < exact[0][1] else None
+                    if start_ticks is not None or not require_start:
+                        self._ends.remove(exact[0])
+                        return exact[0][1], exact[0][2], 'block_id', start_ticks
+                elif matches and lower is not None:
                     start_ticks = matches[0]
                     next_start = next((ticks for ticks in starts if ticks > start_ticks), None)
                     separated = frame_period_ticks is not None and upper < frame_period_ticks / 2
@@ -348,7 +352,8 @@ class MVSCapture:
                 self._enable_event('ExposureStart', start=True)
             except MVSError:
                 # Some firmware supplies the ExposureEnd BlockId directly.
-                pass
+                if trigger_mode == 'action':
+                    raise
             auto, exposure = sdk.MVCC_ENUMVALUE(), sdk.MVCC_FLOATVALUE()
             if (self.cam.MV_CC_GetEnumValue('ExposureAuto', auto) == 0 and auto.nCurValue == 0
                     and self.cam.MV_CC_GetFloatValue('ExposureTime', exposure) == 0):
@@ -360,7 +365,7 @@ class MVSCapture:
         check(self.cam.MV_CC_StartGrabbing(), 'start grabbing')
         self.grabbing = True
 
-    def read(self, timestamp_policy: str, timeout_ms: int = 250):
+    def read(self, timestamp_policy: str, timeout_ms: int = 250, *, require_exposure_start: bool = False):
         sdk = self.sdk
         frame = sdk.MV_FRAME_OUT()
         result = self.cam.MV_CC_GetImageBuffer(frame, timeout_ms)
@@ -376,7 +381,7 @@ class MVSCapture:
             if timestamp_policy == 'exposure_end':
                 ticks, event_arrival, association, start_ticks = self.events.take(
                     frame_id, frame_ticks, self.frequency, exposure,
-                    frame_period_ticks=self.frame_period_ticks)
+                    frame_period_ticks=self.frame_period_ticks, require_start=require_exposure_start)
             else:
                 if not frame_ticks:
                     raise MVSError('camera frame has no device timestamp')

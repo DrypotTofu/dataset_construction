@@ -1804,21 +1804,25 @@ async function loadMotion(token, expectedSession) {
   drawMotion();
 }
 
+function motionData() {
+  return state.alignmentPreview?.motion ?? { rows: state.motionRows, joints: state.motionJoints };
+}
+
 function drawMotion() {
   const cv = $('motion');
   const displayWidth = Math.round(cv.getBoundingClientRect().width);
   if (displayWidth >= 320 && cv.width !== displayWidth) cv.width = displayWidth;
   const ctx = cv.getContext('2d');
-  const rows = state.motionRows;
+  const {rows, joints} = motionData();
   const showAll = state.curveArm === 'all';
   const selectedArm = 'arm' + state.curveArm;
   const armKeys = showAll
-    ? Object.keys(state.motionJoints)
-    : state.motionJoints[selectedArm]
+    ? Object.keys(joints)
+    : joints[selectedArm]
       ? [selectedArm]
       : [];
   const jointNames = [
-    ...new Set(armKeys.flatMap((arm) => Object.keys(state.motionJoints[arm] || {}))),
+    ...new Set(armKeys.flatMap((arm) => Object.keys(joints[arm] || {}))),
   ].sort((a, b) => parseInt(a.split('_')[1], 10) - parseInt(b.split('_')[1], 10));
   state.motionLayout = [];
   if (!rows.length || !armKeys.length || !jointNames.length) {
@@ -1870,7 +1874,7 @@ function drawMotion() {
     ctx.fillText(`${arm} · 关节角度 (°)`, 12, panelTop + 17);
 
     const values = jointNames
-      .flatMap((joint) => state.motionJoints[arm][joint] || [])
+      .flatMap((joint) => joints[arm][joint] || [])
       .filter(Number.isFinite);
     if (!values.length) return;
     let minimum = Math.min(...values);
@@ -1901,7 +1905,7 @@ function drawMotion() {
     ctx.textAlign = 'left';
 
     jointNames.forEach((joint, jointIndex) => {
-      const series = state.motionJoints[arm][joint] || [];
+      const series = joints[arm][joint] || [];
       ctx.strokeStyle = JOINT_COLORS[jointIndex % JOINT_COLORS.length];
       ctx.lineWidth = compact ? 1 : 1.2;
       ctx.beginPath();
@@ -1921,8 +1925,10 @@ function drawMotion() {
       ctx.stroke();
     });
 
-    if (state.nRows > 1) {
-      const x = plot.left + (state.row / (state.nRows - 1)) * (plot.right - plot.left);
+    const firstRow = rows[0];
+    const lastRow = state.alignmentPreview?.motion ? rows.at(-1) : state.nRows - 1;
+    if (lastRow > firstRow && state.row >= firstRow && state.row <= lastRow) {
+      const x = plot.left + ((state.row - firstRow) / (lastRow - firstRow)) * (plot.right - plot.left);
       ctx.strokeStyle = '#ffffff';
       ctx.beginPath();
       ctx.moveTo(x, plot.top);
@@ -1964,7 +1970,8 @@ function hideMotionTooltip() {
 function motionEventPoint(event) {
   const cv = $('motion');
   const rect = cv.getBoundingClientRect();
-  if (!rect.width || !rect.height || !state.motionRows.length) return null;
+  const {rows, joints} = motionData();
+  if (!rect.width || !rect.height || !rows.length) return null;
   const x = ((event.clientX - rect.left) * cv.width) / rect.width;
   const y = ((event.clientY - rect.top) * cv.height) / rect.height;
   const layout = state.motionLayout.find(
@@ -1974,9 +1981,9 @@ function motionEventPoint(event) {
   const fraction = (x - layout.plot.left) / Math.max(1, layout.plot.right - layout.plot.left);
   const index = Math.max(
     0,
-    Math.min(state.motionRows.length - 1, Math.round(fraction * (state.motionRows.length - 1))),
+    Math.min(rows.length - 1, Math.round(fraction * (rows.length - 1))),
   );
-  return { layout, index, row: state.motionRows[index] };
+  return { layout, index, row: rows[index], joints: joints[layout.arm] };
 }
 
 function updateMotionPointer(event, seek = false) {
@@ -1995,7 +2002,7 @@ function updateMotionPointer(event, seek = false) {
   const tooltip = $('motion-tooltip');
   const values = point.layout.jointNames
     .map((joint, index) => {
-      const value = (state.motionJoints[point.layout.arm][joint] || [])[point.index];
+      const value = point.joints[joint]?.[point.index];
       const color = JOINT_COLORS[index % JOINT_COLORS.length];
       return `<span><i style="background:${color}"></i>J${esc(joint.split('_')[1])} ${esc(fmt(value, 2))}°</span>`;
     })
@@ -2045,6 +2052,10 @@ function setAlignmentPreview(plan) {
     }
   }
   state.alignmentPreview = plan || null;
+  state.motionHoverIndex = -1;
+  state.motionHoverArm = null;
+  hideMotionTooltip();
+  scheduleMotionDraw();
   state.previewFrameCache = {};
   state.crit = {};
   state.lastDraw = {};
@@ -2058,6 +2069,7 @@ function setAlignmentPreview(plan) {
   } else if (state.session && state.nRows) {
     ensureRowCached(state.row);
     startRenderLoop();
+    scheduleRowStatus(state.row);
   }
 }
 
@@ -2315,6 +2327,17 @@ function drawPreviewFrame(canvas, image) {
   ctx.drawImage(image, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
 }
 
+function drawPreviewStatus(canvas, message) {
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#111';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = '#ddd';
+  ctx.font = `${Math.max(16, Math.round(canvas.height * 0.045))}px "Microsoft YaHei", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(message, canvas.width / 2, canvas.height / 2);
+}
+
 function startRenderLoop() {
   if (state.rafId || document.hidden) return;
   const tick = () => {
@@ -2324,16 +2347,30 @@ function startRenderLoop() {
     if (!state.session || !state.nRows) return;
     for (const cam of CAMERAS) {
       if (!isCameraVisible(cam)) continue;
-      const cache = frameCache(cam);
-      if (!cache || !cache.size) continue;
-      let r = state.row;
-      const preview = state.alignmentPreview?.streams?.[cam] ? state.alignmentPreview : null;
-      const earliest = Math.max(preview?.startRow || 0, r - PLAYBACK_BUFFER);
-      while (r >= earliest && !cache.has(r)) r--;
-      if (r < earliest) continue;
-      const im = cache.get(r);
       const cv = $(`cam-${CAMERA_SLOTS[cam]}`);
       if (!cv) continue;
+      const cache = frameCache(cam);
+      let r = state.row;
+      const previewRows = state.alignmentPreview?.streams?.[cam];
+      if (previewRows) {
+        const sample = previewRows[r];
+        const frame = cache.get(r);
+        const status = sample === undefined ? '超出预览范围' :
+          sample === null ? '此处缺少匹配帧' :
+          !frame?.complete ? '正在加载当前帧' :
+          !frame.naturalWidth ? '当前帧加载失败' : '';
+        if (status) {
+          if (state.lastDraw[cam] !== status) drawPreviewStatus(cv, status);
+          state.lastDraw[cam] = status;
+          if (!sample || !frame || frame.complete) continue;
+        }
+      } else {
+        if (!cache.size) continue;
+        const earliest = Math.max(0, r - PLAYBACK_BUFFER);
+        while (r >= earliest && !cache.has(r)) r--;
+        if (r < earliest) continue;
+      }
+      const im = cache.get(r);
       if (!(im.complete && im.naturalWidth > 0)) {
         if (!im._renderLoadRegistered) {
           im._renderLoadRegistered = true;
@@ -2712,6 +2749,10 @@ async function fetchRowStatus(row, expectedSession) {
 }
 
 function scheduleRowStatus(row) {
+  if (state.alignmentPreview?.robotRows?.[row]) {
+    renderArmStatus();
+    return;
+  }
   if (state.playing && state.statusTimer != null) return;
   clearTimeout(state.statusTimer);
   const name = state.session;
@@ -2742,7 +2783,7 @@ function renderArmStatus() {
     b.classList.toggle('active', i + 1 === state.arm);
   });
   const box = $('arm-status');
-  const rs = state.rowStatus;
+  const rs = state.alignmentPreview?.robotRows?.[state.row] || state.rowStatus;
   const a = rs && rs.arms ? rs.arms[`arm${state.arm}`] : null;
   if (!a) {
     box.innerHTML = '<span class="v na">暂无数据</span>';

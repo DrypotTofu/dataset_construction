@@ -20,6 +20,14 @@
     excluded: '排除',
     stale: '需要重新验收',
   };
+  const exportBlockers = {
+    empty_episode: '系统未能构建可导出的帧',
+    system_error: '仍有阻止导出的系统错误',
+    stale: '来源已变更，需要重新运行系统检查',
+    rework: 'Episode 正在返工',
+    excluded: 'Episode 已排除',
+    unreviewed: 'Episode 尚未验收',
+  };
   let model,
     playEnd = null;
 
@@ -63,6 +71,7 @@
     }
     for (const [key, text] of choices) node.append(new Option(text, key));
     if (value !== null && value !== undefined) node.value = value;
+    else if (placeholder) node.value = '';
     if (node.selectedIndex < 0) node.selectedIndex = 0;
     node.onchange = () => update(node.value);
     return node;
@@ -320,7 +329,6 @@
     const current = {
       session,
       stage: 'alignment',
-      alignmentStage: 'camera',
       reports: [],
       filter: 'all',
       transition: 0,
@@ -353,26 +361,11 @@
   function alignmentStreams(current) {
     const status = current.alignment;
     if (!status) return [];
-    if (current.alignmentStage === 'camera') {
-      return status.streams.filter((stream) => stream.role === 'wrist');
-    }
-    return status.streams.filter((stream) => stream.id === status.anchor_stream_id);
+    return status.streams.filter((stream) => status.adjustable_stream_ids?.includes(stream.id));
   }
 
   function activeStream(current) {
-    const available = alignmentStreams(current);
-    return available.find((stream) => stream.id === current.stream) || available[0];
-  }
-
-  function changeAlignmentStage(current, stage) {
-    if (stage === current.alignmentStage) return;
-    if (current.offsetDirty && !confirm('放弃当前偏移草稿并切换对齐步骤？')) return;
-    current.alignmentStage = stage;
-    current.stream = alignmentStreams(current)[0]?.id;
-    current.unlock = false;
-    resetOffset(current);
-    message('');
-    render();
+    return alignmentStreams(current)[0];
   }
 
   function resetOffset(current) {
@@ -386,20 +379,19 @@
     app.setAlignmentPreview(null);
   }
 
-  function normaliseOffset(delta) {
-    const rounded = Math.round(delta * 1000) / 1000;
-    return Object.is(rounded, -0) ? 0 : rounded;
+  function offsetMicroseconds(delta) {
+    return Math.sign(delta) * Math.round(Math.abs(delta) * 1000);
   }
 
   function formatOffset(delta) {
-    return delta.toFixed(3).replace(/\.?0+$/, '');
+    return (offsetMicroseconds(delta) / 1000 || 0).toFixed(3).replace(/\.?0+$/, '');
   }
 
   function setOffset(current, delta, updateField) {
     clearTimeout(current.previewTimer);
     current.previewTimer = null;
-    current.delta = normaliseOffset(delta);
-    current.offsetDirty = current.delta !== 0;
+    current.delta = Number.isFinite(delta) ? delta : 0;
+    current.offsetDirty = offsetMicroseconds(current.delta) !== 0;
     current.preview = current.comparison = null;
     current.previewSeq += 1;
     app.setAlignmentPreview(null);
@@ -410,11 +402,8 @@
   }
 
   function paintOffset(current) {
-    const delta = current.delta;
-    const wristIds = alignmentStreams(current)
-      .map((stream) => stream.id)
-      .join('＋');
-    const target = current.alignmentStage === 'camera' ? `双腕相机（${wristIds}）` : '四路图像整体';
+    const delta = offsetMicroseconds(current.delta) / 1000;
+    const target = '双目内窥镜';
     const direction = delta < 0 ? '提前' : delta > 0 ? '延后' : '无新增偏移';
     if (!current.offsetText) return;
     const text = delta ? `${target} ${direction} ${Math.abs(delta).toFixed(3)} ms` : direction;
@@ -429,18 +418,35 @@
 
   function previewPlan(current, payload) {
     const streams = {};
-    for (const row of payload.window_rows) {
+    const robotRows = {};
+    const {window_rows: rows} = payload;
+    const joints = {};
+    let hasJointData = false;
+    for (const [index, row] of rows.entries()) {
+      if (row.arms) {
+        robotRows[row.row] = { arms: row.arms };
+        for (const [arm, state] of Object.entries(row.arms)) {
+          if (!state.joint_angles_deg) continue;
+          hasJointData = true;
+          for (const [joint, value] of Object.entries(state.joint_angles_deg)) {
+            joints[arm] ||= {};
+            joints[arm][joint] ||= Array(rows.length).fill(null);
+            joints[arm][joint][index] = value;
+          }
+        }
+      }
       for (const [id, match] of Object.entries(row.streams)) {
-        if (!match.sample_id) continue;
         if (!streams[id]) streams[id] = {};
-        streams[id][row.row] = match.sample_id;
+        streams[id][row.row] = match.sample_id || null;
       }
     }
     return {
       session: current.session,
-      startRow: payload.window_rows[0].row,
-      endRow: payload.window_rows[payload.window_rows.length - 1].row,
+      startRow: rows[0].row,
+      endRow: rows.at(-1).row,
       streams,
+      robotRows,
+      motion: hasJointData ? { rows: rows.map((row) => row.row), joints } : null,
     };
   }
 
@@ -452,7 +458,7 @@
       details.push(`机器人覆盖率 ${percent(gate.pose_coverage)}（要求 ${percent(gate.min_robot_coverage)}）`);
     }
     if (Number.isFinite(gate.coverage)) {
-      const label = gate.stage === 'camera' ? '内窥镜主视角覆盖率' : '覆盖率';
+      const label = '整段覆盖率';
       const baseline = Number.isFinite(gate.base_coverage)
         ? `（基线 ${percent(gate.base_coverage)}，允许下降 ${percent(gate.max_coverage_drop)}）`
         : '';
@@ -487,31 +493,31 @@
 
   async function previewOffset(current) {
     if (!current.offsetDirty || !Number.isFinite(current.delta)) return;
+    const microseconds = offsetMicroseconds(current.delta);
+    if (!Number.isSafeInteger(microseconds)) throw new Error('偏移超出可处理范围');
     const sequence = ++current.previewSeq;
     const at = state.row;
     const isCurrent = () => alive(current) && sequence === current.previewSeq;
     message('正在生成对齐预览，请稍候…');
     const grid = await request(current, '/alignment/row/' + at);
     if (!isCurrent()) return;
-    const cameraStage = current.alignmentStage === 'camera';
     const stream = activeStream(current);
     const match = grid.frame.streams[stream?.id];
-    const reference = cameraStage ? grid.frame.streams[current.alignment.anchor_stream_id] : match;
-    if (!match?.sample_id || !match.aligned_timestamp_ns || !reference?.aligned_timestamp_ns) {
-      throw new Error('此参考帧没有匹配视频，请换一帧');
+    const pairTime = grid.frame.endoscope_reference_timestamp_ns;
+    if (!match?.sample_id || !pairTime) {
+      throw new Error('此行没有匹配的内窥镜帧对，请换一帧');
     }
     if (grid.revision !== current.alignment.revision)
       throw new Error('对齐版本已变化，请重新打开当前会话');
-    const target = BigInt(reference.aligned_timestamp_ns) + BigInt(Math.round(current.delta * 1e6));
+    const target = BigInt(pairTime) + BigInt(microseconds) * 1000n;
     const draft = {
       base_revision: grid.revision,
-      scope: cameraStage ? 'wrist_group' : 'camera_group',
-      stage: current.alignmentStage,
+      scope: 'stereo_group',
+      stage: 'camera',
       stream_id: stream.id,
       group_id: null,
       anchor_sample_id: match.sample_id,
       target_robot_timestamp_ns: target.toString(),
-      allow_individual_stereo_adjustment: false,
       created_by: 'operator',
       workbench_key: current.alignment.key,
     };
@@ -567,11 +573,13 @@
     panel.append(
       el(
         'p',
-        `局部有效覆盖率 ${(result.coverage_before * 100).toFixed(1)}% → ${(result.coverage_after * 100).toFixed(1)}%`,
+        `预览播放位置有效率 ${(result.coverage_before * 100).toFixed(1)}% → ${(result.coverage_after * 100).toFixed(1)}%`,
       ),
     );
     const {gate, metrics} = result.quality || {};
     if (gate) panel.append(el('p', '整段门禁 · ' + gateSummary({...gate, pose_coverage: metrics?.pose_coverage})));
+    if (Number.isFinite(metrics?.pose_coverage))
+      panel.append(el('p', `整段机器人状态有效率 ${(metrics.pose_coverage * 100).toFixed(1)}%`));
     for (const [id, rate] of Object.entries(metrics?.camera_coverage || {})) {
       const baseline = metrics?.base_camera_coverage?.[id];
       const before = Number.isFinite(baseline) ? `${(baseline * 100).toFixed(1)}% → ` : '';
@@ -592,13 +600,12 @@
           '/alignment/image?' +
           new URLSearchParams({ stream_id: id, sample_id: match.sample_id });
         const figure = el('figure');
-        const cameraStage = current.alignmentStage === 'camera';
-        const error = Number(cameraStage ? match.camera_error_ms : match.error_ms);
+        const error = match.camera_error_ms;
         figure.append(
           photo,
           el(
             'figcaption',
-            `${id} · ${cameraStage ? '图像—内窥镜' : '图像—机器人'}匹配误差 ` +
+            `${id} · 距腕机参考时刻 ` +
               (Number.isFinite(error) ? error.toFixed(3) : '—') +
               ' ms',
           ),
@@ -612,7 +619,7 @@
       panel.append(
         el(
           'p',
-          `新增超差帧 ${result.over_gap_count} · 缺失或越界区间 ${result.out_of_range_ranges.length}`,
+          `新增超差位置 ${result.over_gap_count} · 超差、缺失或越界区间 ${result.out_of_range_ranges.length}`,
           'workbench-warn',
         ),
       );
@@ -626,7 +633,6 @@
     const status = current.alignment;
     if (!status) return body.append(el('p', '正在载入对齐状态'));
     const running = busy(current, 'alignment-auto', 'adjust-apply');
-    const cameraStage = current.alignmentStage === 'camera';
     const stateLabel = running
       ? '重建中'
       : !status.ready
@@ -640,7 +646,8 @@
               : status.reviewed
                 ? '已生效'
                 : '待复核';
-    body.append(actions(el('strong', stateLabel)));
+    const referenceLabel = status.ready ? '参考时间 · 双腕曝光中点' : '';
+    body.append(actions(el('strong', stateLabel), el('span', referenceLabel)));
     if (!status.ready) {
       body.append(
         button('开始自动对齐', () => job(current, '/workbench/alignment/auto', {}), running),
@@ -659,66 +666,13 @@
     for (const warning of status.quality.warnings || [])
       body.append(el('p', warning, 'workbench-warn'));
 
-    const cameraStep = button(
-      '1. 腕机 — 双目内窥镜',
-      () => changeAlignmentStage(current, 'camera'),
-      running,
-    );
-    const robotStep = button(
-      '2. 四路图像 — 机器人状态',
-      () => changeAlignmentStage(current, 'robot'),
-      running,
-    );
-    cameraStep.setAttribute('aria-pressed', String(cameraStage));
-    robotStep.setAttribute('aria-pressed', String(!cameraStage));
-    body.append(actions(cameraStep, robotStep));
-
-    const stream = activeStream(current);
-    if (!stream) {
-      body.append(
-        el('p', cameraStage ? 'Session 中没有可调整的腕部相机' : 'Session 中没有内窥镜主视角'),
-      );
+    if (!activeStream(current)) {
+      body.append(el('p', '当前会话没有可调整的内窥镜帧对'));
       return;
     }
-    const adjustableStreams = alignmentStreams(current);
-    body.append(
-      el(
-        'p',
-        cameraStage
-          ? `第一步：以 ${status.anchor_stream_id} 为主视角，同时调整两台腕部相机。负值提前、正值延后，双腕保持相同偏移，双目保持锁定。`
-          : '第二步：将四路图像作为整体与机器人状态对齐。这里只修改公共偏移，第一步建立的相机间相对偏移会完整保留。',
-      ),
-    );
-    if (cameraStage) {
-      body.append(
-        el(
-          'p',
-          `双腕相机（${adjustableStreams.map((item) => item.id).join('＋')}）`,
-          'workbench-wrist-group',
-        ),
-      );
-      const wristOffsets = new Set(adjustableStreams.map((item) => item.camera_offset_ns));
-      if (wristOffsets.size > 1) {
-        body.append(
-          el(
-            'p',
-            '历史版本中的双腕偏移不一致；应用本次调整后，两台腕部相机将使用相同的绝对偏移。',
-            'workbench-warn',
-          ),
-        );
-      }
-    } else {
-      const anchorPicker = select(
-        adjustableStreams.map((item) => [item.id, item.id]),
-        stream.id,
-        null,
-        () => {},
-      );
-      anchorPicker.disabled = true;
-      body.append(actions(label('整体调整锚点', anchorPicker)));
-    }
+    body.append(el('p', '自动对齐以双腕曝光中点为参考。人工调整会一起移动两路内窥镜，再重新匹配帧对。负值提前，正值延后。'));
 
-    const offsetInput = input(String(current.delta));
+    const offsetInput = input(formatOffset(current.delta));
     Object.assign(offsetInput, {
       type: 'number',
       step: '0.001',
@@ -789,7 +743,7 @@
         await job(current, '/alignment/adjustments?background=true', {...draft, force: true, force_reason: reason});
         return;
       }
-      const linkage = current.alignmentStage === 'camera' ? '，同时应用到两台腕部相机' : '';
+      const linkage = '，同时应用到内窥镜左右目';
       if (!confirm(current.offsetText.textContent + linkage + '。重建并应用这个调整？')) return;
       await job(current, '/alignment/adjustments?background=true', draft);
     });
@@ -862,12 +816,12 @@
     body.append(advanced);
 
     const metrics = el('div', undefined, 'workbench-streams');
-    const entries = cameraStage
-      ? status.streams.filter((entry) => entry.role === 'wrist')
-      : status.streams;
-    for (const entry of entries) {
-      const metric = cameraStage ? entry.camera_error_ms : entry.error_ms;
-      const offset = cameraStage ? entry.camera_offset_ns : entry.robot_offset_ns;
+    const poseCoverage = status.quality?.metrics?.pose_coverage;
+    if (Number.isFinite(poseCoverage))
+      metrics.append(el('p', `整段机器人状态有效率 ${(poseCoverage * 100).toFixed(1)}%`));
+    for (const entry of alignmentStreams(current)) {
+      const metric = entry.camera_error_ms;
+      const offset = entry.camera_offset_ns;
       const error = Number(metric?.p95 ?? metric?.p95_ms);
       const direction = offset < 0 ? '提前' : offset > 0 ? '延后' : '偏移';
       metrics.append(
@@ -876,7 +830,7 @@
           `${entry.id} · 有效覆盖 ${(100 * (entry.coverage || 0)).toFixed(1)}% · ` +
             `${direction} ${(Math.abs(Number(offset)) / 1e6).toFixed(3)} ms` +
             (Number.isFinite(error)
-              ? ` · P95 ${cameraStage ? '图像—内窥镜' : '图像—机器人'}误差 ${error.toFixed(3)} ms`
+              ? ` · P95 距腕机参考时刻 ${error.toFixed(3)} ms`
               : ''),
         ),
       );
@@ -901,19 +855,8 @@
         if (alive(current)) render();
       }
     };
-    if (!cameraStage) current.reviewAlignment = button('完成时间对齐', review);
-    body.append(
-      metrics,
-      actions(
-        cameraStage
-          ? button(
-              '进入第二步：四路图像 — 机器人状态',
-              () => changeAlignmentStage(current, 'robot'),
-              running || current.offsetDirty,
-            )
-          : current.reviewAlignment,
-      ),
-    );
+    current.reviewAlignment = button('完成时间对齐', review);
+    body.append(metrics, actions(current.reviewAlignment));
     paintOffset(current);
   }
 
@@ -986,6 +929,7 @@
     const current = model;
     const editor = current.editor;
     if (current.pendingWrite) return;
+    if (editor.splitPoints != null) throw new Error('请先生成子任务区间或退出分割点模式');
     if (!editor.document.task) throw new Error('请先选择 Task 及指令');
     current.pendingWrite = true;
     render();
@@ -1032,6 +976,7 @@
       ['all', '全部'],
       ['fail', '有错误'],
       ['warn', '有警告'],
+      ['human_passed', '人工审核通过'],
       ...Object.entries(names),
     ];
     const controls = actions(
@@ -1053,6 +998,7 @@
       (item) =>
         item.status === current.filter ||
         current.filter === 'all' ||
+        (current.filter === 'human_passed' && item.human_review?.passed) ||
         item.checks.some((check) => check.status === current.filter),
     );
     const section = el('div', undefined, 'workbench-quality');
@@ -1061,7 +1007,8 @@
       if (!filtered.includes(entry)) continue;
       const errors = entry.checks.filter((check) => check.status === 'fail').length;
       const item = button(
-        `Episode ${i + 1} · ${names[entry.status]} · ${entry.n_samples} 帧 · ${errors} 个错误`,
+        `Episode ${i + 1} · ${names[entry.status]} · ${entry.n_samples} 帧 · ${errors} 个错误` +
+          (entry.human_review?.passed ? ' · 人工审核通过' : ''),
         () => {
           current.qualitySelection = entry.episode_id;
           seek(current.editor.index(entry.start_ns));
@@ -1082,6 +1029,7 @@
     detail.append(
       actions(
         el('strong', names[item.status]),
+        ...(item.human_review?.passed ? [el('span', '人工审核通过')] : []),
         el('span', item.is_complete_task ? '完整任务' : '连续片段'),
         button('开头', () => seek(start)),
         button('中间', () => seek(Math.floor((start + end) / 2))),
@@ -1125,7 +1073,8 @@
     const source = el('details');
     source.append(
       el('summary', '来源与验收记录'),
-      el('pre', JSON.stringify({ source: item.source, decisions: item.decisions || [] }, null, 2)),
+      el('pre', JSON.stringify({ source: item.source, decisions: item.decisions || [],
+        human_review: item.human_review }, null, 2)),
     );
     const acknowledge = el('input');
     acknowledge.type = 'checkbox';
@@ -1141,6 +1090,23 @@
       () => {},
     );
     const actionsDisabled = item.status === 'stale' || dirty(current);
+    const humanReview = button(item.human_review?.passed ? '撤销人工审核通过' : '标记人工审核通过',
+      async () => {
+        if (!alive(current) || current.pendingWrite) return;
+        current.pendingWrite = true;
+        body.inert = true;
+        try {
+          await request(current, '/workbench/quality/human-review', {
+            key: item.source_key,
+            episode_id: item.episode_id,
+            passed: !item.human_review?.passed,
+          }, 'PUT');
+          if (alive(current)) await loadReports(current);
+        } finally {
+          current.pendingWrite = false;
+          if (alive(current)) render();
+        }
+      }, actionsDisabled);
     async function decide(decision) {
       if (!alive(current) || current.pendingWrite) return;
       const reworkStage = stage.value;
@@ -1186,9 +1152,12 @@
         item.status === 'passed';
     };
     detail.append(source);
+    if (item.human_review?.passed && item.export_eligibility?.blocker)
+      detail.append(el('p', exportBlockers[item.export_eligibility.blocker]));
     if (warns) detail.append(label('我已知悉当前 Episode 的警告', acknowledge));
     detail.append(
       actions(
+        humanReview,
         pass,
         reason,
         stage,
@@ -1204,7 +1173,7 @@
       button(
         '进入生成数据集',
         () => changeStage('export'),
-        !current.reports.some((entry) => entry.status === 'passed'),
+        !current.reports.some((entry) => entry.export_eligibility?.method || entry.human_review?.passed),
       ),
     );
   }
@@ -1225,7 +1194,8 @@
       };
       list.append(
         label(
-          `Episode ${i + 1} · ${entry.is_complete_task ? '完整任务' : '连续片段'} · ${entry.n_samples} 帧`,
+          `Episode ${i + 1} · ${entry.is_complete_task ? '完整任务' : '连续片段'} · ${entry.n_samples} 帧` +
+            (entry.export_eligibility?.method === 'human_review' ? ' · 人工审核通过' : ''),
           box,
         ),
       );
@@ -1241,7 +1211,25 @@
       ),
       list,
     );
-    if (!data.episodes.length) body.append(el('p', '当前版本没有验收通过的 Episode'));
+    if (!data.episodes.length) body.append(el('p', '当前版本没有可生成的 Episode'));
+    for (const entry of data.blocked_human_episodes || []) {
+      const details = el('details');
+      const blocker = entry.export_eligibility.blocker;
+      details.append(el('summary', `人工审核通过 · ${entry.n_samples} 帧 · ${exportBlockers[blocker]}`));
+      if (['empty_episode', 'system_error'].includes(blocker)) {
+        const issues = el('ul');
+        for (const check of entry.export_eligibility.blocking_checks) {
+          issues.append(el('li', check.message));
+        }
+        details.append(issues);
+      }
+      details.append(button('查看质量验收', async () => {
+        current.filter = 'all';
+        current.qualitySelection = entry.episode_id;
+        await changeStage('quality');
+      }));
+      body.append(details);
+    }
     const p = data.profile;
     body.append(
       el(

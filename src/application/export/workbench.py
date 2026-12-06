@@ -15,8 +15,10 @@ import numpy as np
 from application.alignment.adjuster import AlignmentAdjuster, ProcessingProfile
 from application.annotation.payload import document_payload
 from domain.alignment.columns import stream_column_key
+from domain.alignment.frame_quality import reused_frame_count
+from domain.alignment.revision import GRID_SEMANTICS
 from domain.vocabulary import Vocabulary, VocabularyError
-from domain.constants import ARMS
+from domain.constants import ARMS, CAMERA_MATCH_GAP_NS
 from application.export.base import DatasetExporter
 from application.export.profiles import ExportProfile
 from application.export.validation import InvalidDataError, scan_invalid, validate_export_shapes
@@ -28,6 +30,9 @@ from domain.fingerprints import sha256_json
 from application.jobs.execution import CLEANING_REL, publish_job_output
 
 _CLEANING_FIELDS = ('trim', 'kept_ranges', 'excluded_ranges', 'exclusion_reasons')
+_EPISODE_REUSE_LIMIT_PERCENT = 5
+_SUBTASK_REUSE_LIMIT_PERCENT = 10
+_FRAME_REUSE_CHECKS = frozenset(('episode_frame_reuse', 'subtask_frame_reuse'))
 
 
 class WorkbenchConflict(ValueError):
@@ -78,7 +83,6 @@ class DatasetWorkbench:
             instruction_level=dataset['instruction_level'],
             fps=self.adjuster._grid_fps() or self.adjuster.profile.alignment['target_fps'],
             on_invalid=dataset['on_invalid'],
-            chunk_steps=dataset['chunk_steps'],
             min_duration_ns=round(dataset['min_duration_s'] * 1e9),
             preserve_source_timestamps=dataset['preserve_source_timestamps'],
             camera_streams=tuple(stream.id for stream in self.cameras))
@@ -142,8 +146,8 @@ class DatasetWorkbench:
     def rows(self) -> list[dict]:
         if self.revision:
             self.adjuster.store.require_usable(self.revision)
-            return self.adjuster.store.read_grid(self.revision)
-        return self.files.read_grid(self.grid_path)
+            return self.adjuster.reference_rows(self.revision)
+        return self.adjuster.review_camera_matches(self.files.read_grid(self.grid_path))
 
     @cached_property
     def timeline(self):
@@ -177,16 +181,16 @@ class DatasetWorkbench:
         review = self.files.read_json(self.alignment_path) or {}
         quality = self.files.read_json(self.grid_path.with_name('quality.json')) or {}
         manifest = self.files.read_json(self.grid_path.with_name('manifest.json')) or {}
-        ready = bool(self.alignment_inputs['grid'] and all(self.alignment_inputs['derived'].values()))
+        ready = bool(manifest.get('grid_semantics') == GRID_SEMANTICS
+                     and self.alignment_inputs['grid'] and all(self.alignment_inputs['derived'].values()))
         gate_ok = (ready and bool(quality.get('ok'))
-                   and self.adjuster.matches_alignment_config(manifest, quality)
+                   and self.adjuster.matches_alignment_config(manifest)
                    and manifest.get('capture_sha256') == self.alignment_inputs['capture']
                    and manifest.get('grid_sha256', self.alignment_inputs['grid']) == self.alignment_inputs['grid'])
         reviewed = review.get('streams', {}) if review.get('key') == self.alignment_key else {}
         offsets = self.adjuster.current_offsets()
         metrics = quality.get('metrics', {}).get('camera_error_ms', {})
         camera_metrics = quality.get('metrics', {}).get('camera_to_anchor_error_ms', {})
-        common_offset = offsets.get(self.adjuster.anchor_stream_id, 0)
         streams = []
         for stream in self.cameras:
             key = camera_key(stream.id)
@@ -195,8 +199,7 @@ class DatasetWorkbench:
             streams.append({'id': stream.id, 'role': stream.role,
                             'stereo_group': stream.stereo_group,
                             'source_group': stream.source_group, 'offset_ns': offsets.get(stream.id, 0),
-                            'camera_offset_ns': offsets.get(stream.id, 0) - common_offset,
-                            'robot_offset_ns': common_offset,
+                            'camera_offset_ns': offsets.get(stream.id, 0),
                             'coverage': covered / len(self.rows) if ready and self.rows else None,
                             'error_ms': metrics.get(stream.id),
                             'camera_error_ms': camera_metrics.get(stream.id),
@@ -209,8 +212,10 @@ class DatasetWorkbench:
         return {'revision': self.revision, 'key': self.alignment_key, 'ready': ready,
                 'gate_ok': gate_ok, 'quality': quality, 'streams': streams, 'fps': self.spec.fps,
                 'forced': bool(active and active.forced),
+                'grid_semantics': manifest.get('grid_semantics'),
                 'anchor_stream_id': self.adjuster.anchor_stream_id,
-                'stages': {'camera': 'wrist_to_endoscope', 'robot': 'camera_group_to_robot'},
+                'reference_stream_ids': self.adjuster.wrists,
+                'adjustable_stream_ids': self.adjuster.eyes,
                 'reviewed': bool(streams and gate_ok and all(s['review'] for s in streams))}
 
     def change_point(self, row: int, direction: int) -> int | None:
@@ -384,6 +389,9 @@ class DatasetWorkbench:
                 raise ValueError('fragment endpoint must be on the reference grid')
             if any(event['timestamp_ns'] not in current.boundaries for event in doc.events):
                 raise ValueError('event timestamp must be on the reference grid')
+            if any(s.recovery_start_ns is not None and s.recovery_start_ns not in current.boundaries
+                   for s in doc.segments):
+                raise ValueError('recovery start must be on the reference grid')
             validation = current.repo.validate(doc, require_task=True)
             if not validation.ok:
                 raise ValueError('; '.join(validation.problems))
@@ -432,7 +440,7 @@ class DatasetWorkbench:
                     stat = None
                 files[f'{stream.id}/{name}'] = (
                     (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) if stat else None)
-        return {'quality_schema': 2, 'alignment': self.alignment_key,
+        return {'quality_schema': 4, 'alignment': self.alignment_key,
                 'annotation': self.files.sha256_file(self.repo.path),
                 'vocabulary': self.vocabulary.lock(), 'config': self.adjuster.config_hash,
                 'code': self.adjuster.code_version, 'images': sha256_json(files)}
@@ -464,6 +472,35 @@ class DatasetWorkbench:
             elif metadata.get('height') and metadata.get('width'):
                 sizes[stream.id] = (int(metadata['height']), int(metadata['width']))
         return sizes
+
+    def _reuse_checks(self, start_ns: int, end_ns: int) -> list[dict]:
+        camera_ids = [camera.id for camera in self.cameras]
+        checks = []
+
+        def measure(code: str, label: str, start: int, end: int, limit: int) -> None:
+            rows = self.rows[bisect_left(self.timestamps, start):bisect_left(self.timestamps, end)]
+            if not rows:
+                return
+            repeated = reused_frame_count(rows, camera_ids)
+            percent = 100 * repeated / len(rows)
+            checks.append({
+                'code': code, 'status': 'fail' if 100 * repeated > limit * len(rows) else 'pass',
+                'message': f'{label}复用帧比例 {percent:.2f}%（{repeated}/{len(rows)} 行，上限 {limit}%）',
+                'start_ns': str(start), 'end_ns': str(end),
+                'actual': percent, 'threshold': limit,
+            })
+
+        measure('episode_frame_reuse', 'Episode ', start_ns, end_ns, _EPISODE_REUSE_LIMIT_PERCENT)
+        task = self.vocabulary.task(self.document.task.task_id)
+        labels = {subtask.id: subtask.label_zh or subtask.label_en or subtask.id
+                  for subtask in task.subtasks} if task else {}
+        for segment in self.document.segments:
+            start = max(segment.start_ns, start_ns)
+            end = min(segment.end_ns, end_ns)
+            if start < end:
+                name = labels.get(segment.subtask_id, segment.subtask_id)
+                measure('subtask_frame_reuse', f'子任务「{name}」', start, end, _SUBTASK_REUSE_LIMIT_PERCENT)
+        return checks
 
     def episode_report(self, episode) -> dict:
         checks = []
@@ -504,6 +541,7 @@ class DatasetWorkbench:
         start = bisect_left(self.timestamps, episode.start_ns)
         end = bisect_left(self.timestamps, episode.end_ns)
         rows = self.rows[start:end]
+        checks.extend(self._reuse_checks(episode.start_ns, episode.end_ns))
         stereo_limit = self.adjuster.profile.get('alignment', 'manual', 'max_stereo_offset_ms')
         offsets = self.adjuster.current_offsets()
         for group, members in self.adjuster.manifest.stereo_groups().items():
@@ -514,16 +552,18 @@ class DatasetWorkbench:
                       stream=group, actual=relative_ms, threshold=stereo_limit)
         row_times = [int(row['timeline_timestamp_ns']) for row in rows]
         row_positions = {timestamp: pos for pos, timestamp in enumerate(row_times)}
+        observation_rows = [rows[row_positions[sample.timeline_timestamp_ns]]
+                            for sample in episode.samples if sample.timeline_timestamp_ns in row_positions]
         steps = self.spec.chunk_steps
-        grid_ok = all(abs(b - a - 1e9 / self.spec.fps) <= 1
-                      for a, b in zip(row_times, row_times[1:]))
+        grid_ok = self.spec.chunk_steps == 1 or all(
+            abs(b - a - 1e9 / self.spec.fps) <= 1 for a, b in zip(row_times, row_times[1:]))
         windows_ok = bool(episode.samples) and grid_ok and all(
             len(sample.chunk) == steps
             and row_positions.get(sample.timeline_timestamp_ns, len(rows)) + steps < len(rows)
             for sample in episode.samples)
-        check('chunk', 'pass' if windows_ok else 'fail',
-              'Action windows match the continuous row interval' if windows_ok
-              else 'Action window is incomplete or extends beyond a continuous row interval',
+        check('frame_action', 'pass' if windows_ok else 'fail',
+              '每帧图像与区间内相邻状态导出的单步动作配对' if windows_ok
+              else '存在无法和相邻机器人状态配对的帧',
               actual=len(rows), threshold=steps + 1)
         path = [episode.task_id]
         if episode.spec.instruction_level == 'subtask' and episode.metadata.get('segment'):
@@ -547,23 +587,25 @@ class DatasetWorkbench:
             root = (self.session / stream.path).resolve()
             key = camera_key(stream.id)
             expected = self.image_sizes.get(stream.id)
-            limit = self.adjuster.max_match_gap_ns
+            limit_ms = CAMERA_MATCH_GAP_NS / 1e6
             seen = {}
             failed = 0
             closest = (0.0, episode.start_ns)
             warnings = {}
-            for row in rows:
+            for row in observation_rows:
                 timestamp = int(row['timeline_timestamp_ns'])
                 name = row.get(f'{key}.filename')
                 path = (root / name).resolve() if name else root
                 try:
                     if not root.is_relative_to(self.session.resolve()) or not path.is_relative_to(root) or not name:
                         raise ValueError('missing video reference')
-                    if not flag(row.get(f'{key}.in_range')) or not flag(row.get(f'{key}.gap_ok')):
-                        raise ValueError('frame is outside allowed matching interval')
+                    if not flag(row.get(f'{key}.in_range')):
+                        raise ValueError('帧超出相机记录范围')
                     error_ms = float(row.get(f'{key}.match_error_ms') or 0)
-                    if limit and error_ms > limit / 1e6:
-                        raise ValueError('matching error exceeds the Profile limit')
+                    if error_ms > limit_ms:
+                        raise ValueError(f'相机匹配误差超过 {limit_ms:g} ms')
+                    if not flag(row.get(f'{key}.gap_ok')):
+                        raise ValueError('相机帧匹配无效')
                     if path not in seen:
                         size, measurements = self.files.inspect_frame(path, metrics=image_quality['enabled'])
                         if measurements is not None:
@@ -592,22 +634,24 @@ class DatasetWorkbench:
                               else 'video frame missing or could not decode', timestamp,
                               min(episode.end_ns, timestamp + self.grid_step_ns),
                               stream.id, row.get(f'{key}.match_error_ms'),
-                              limit / 1e6 if limit is not None else None)
+                              limit_ms)
             if not failed:
                 check('video', 'pass', 'Frame decode, matching and dimensions validated',
-                      stream=stream.id, actual={'frames': len(rows), 'size': expected}, threshold=expected)
+                      stream=stream.id, actual={'frames': len(observation_rows), 'size': expected},
+                      threshold=expected)
             elif failed > 10:
                 check('video', 'fail', 'Additional affected frames', stream=stream.id, actual=failed - 10)
-            if limit and closest[0] > limit / 1e6 * dataset['warn_match_gap_fraction']:
+            if closest[0] > limit_ms * dataset['warn_match_gap_fraction']:
                 value, time_ns = closest
-                check('near_match_limit', 'warn', 'Matching error is close to the Profile limit',
+                check('near_match_limit', 'warn', '相机匹配误差接近上限',
                       time_ns, min(episode.end_ns, time_ns + self.grid_step_ns),
-                      stream.id, value, limit / 1e6)
+                      stream.id, value, limit_ms)
             for code, (time_ns, value, threshold) in warnings.items():
                 check(code, 'warn', 'Possible image quality issue: ' + code, time_ns,
                       min(episode.end_ns, time_ns + self.grid_step_ns), stream.id, value, threshold)
         covered_ns = sum(int(s['end_ns']) - int(s['start_ns']) for s in episode.metadata['segments'])
         return {'episode_id': episode.episode_id, 'session_id': episode.session_id,
+                'subtask_id': episode.subtask_id if episode.metadata.get('segment') else None,
                 'start_ns': str(episode.start_ns), 'end_ns': str(episode.end_ns),
                 'n_samples': episode.n_samples, 'is_complete_task': episode.is_complete_task,
                 'subtask_coverage': covered_ns / episode.duration_ns,
@@ -620,6 +664,71 @@ class DatasetWorkbench:
     def reports_path(self) -> Path:
         return self.root / 'quality.json'
 
+    @property
+    def human_reviews_path(self) -> Path:
+        return self.root / 'human_reviews.json'
+
+    @staticmethod
+    def _human_review_scope(report: dict) -> dict:
+        source = report['source']
+        return {'alignment': source['alignment'], 'annotation': source['annotation'],
+                'images': source.get('images'), 'subtask_id': report.get('subtask_id'),
+                'start_ns': str(report['start_ns']), 'end_ns': str(report['end_ns'])}
+
+    def _with_human_reviews(self, reports: list[dict]) -> list[dict]:
+        reviews = self.files.read_json(self.human_reviews_path) or {}
+        result = []
+        for report in reports:
+            review = reviews.get(sha256_json(self._human_review_scope(report))) if reviews else None
+            entry = {**report, 'human_review': review}
+            entry['export_eligibility'] = self._export_eligibility(entry)
+            result.append(entry)
+        return result
+
+    @staticmethod
+    def _blocking_export_checks(report: dict, *, human_review: bool) -> list[dict]:
+        return [check for check in report['checks'] if check['status'] == 'fail'
+                and (not human_review or check['code'] not in _FRAME_REUSE_CHECKS)]
+
+    @classmethod
+    def _export_eligibility(cls, report: dict) -> dict:
+        status = report['status']
+        human_review = (report.get('human_review') or {}).get('passed') is True
+        checks = cls._blocking_export_checks(report, human_review=human_review and status != 'passed')
+        if status in ('stale', 'rework', 'excluded'):
+            blocker = status
+        elif not report['n_samples'] or not report.get('frame_sha256'):
+            blocker = 'empty_episode'
+        elif checks:
+            blocker = 'system_error'
+        elif status == 'passed':
+            return {'method': 'acceptance', 'blocker': None}
+        elif status == 'unreviewed' and human_review:
+            return {'method': 'human_review', 'blocker': None}
+        else:
+            blocker = 'unreviewed'
+        return {'method': None, 'blocker': blocker,
+                'blocking_checks': checks if blocker in ('empty_episode', 'system_error') else []}
+
+    def set_human_review(self, episode_id: str, key: str, passed: bool, reviewer: str) -> dict:
+        with self.adjuster._revision_lock(), self.files.lock(self.repo.path), \
+                self.files.lock(self.human_reviews_path):
+            current = self._refresh(self.vocabulary)
+            current.require_fragments()
+            data = self.files.read_json(self.reports_path) or {}
+            if key != current.source_key or key != data.get('key'):
+                raise WorkbenchConflict('quality report inputs changed; rerun the checks')
+            report = next((entry for entry in data['reports'] if entry['episode_id'] == episode_id), None)
+            if not report:
+                raise ValueError('unknown Episode')
+            scope = self._human_review_scope(report)
+            entry = {**scope, 'quality_source_key': key, 'passed': passed,
+                     'reviewer': reviewer, 'reviewed_at': now()}
+            reviews = self.files.read_json(self.human_reviews_path) or {}
+            reviews[sha256_json(scope)] = entry
+            self.files.write_json(self.human_reviews_path, reviews)
+        return entry
+
     def reports(self, *, refresh: bool = False) -> list[dict]:
         current = self.files.read_json(self.reports_path) or {}
         try:
@@ -627,22 +736,28 @@ class DatasetWorkbench:
         except (OSError, ValueError):
             if refresh:
                 raise
-            return [{**report, 'status': 'stale'} for report in current.get('reports', [])]
+            return self._with_human_reviews(
+                [{**report, 'status': 'stale'} for report in current.get('reports', [])])
         if current.get('key') == self.source_key:
-            return current['reports']
+            return self._with_human_reviews(current['reports'])
         if not refresh:
-            return [{**report, 'status': 'stale'} for report in current.get('reports', [])]
+            return self._with_human_reviews(
+                [{**report, 'status': 'stale'} for report in current.get('reports', [])])
         reports = [self.episode_report(episode) for episode in self.built.episodes]
         for i, skipped in enumerate(self.built.skipped):
             interval = skipped['interval']
             reports.append({
                 'episode_id': f'skipped-{i}-{interval["start_ns"]}',
+                'subtask_id': skipped.get('subtask_id'),
                 'session_id': self.adjuster.manifest.session_id, 'generated_at': now(),
                 'source': self.source, 'source_key': self.source_key, 'status': 'unreviewed',
                 'start_ns': str(interval['start_ns']), 'end_ns': str(interval['end_ns']),
                 'n_samples': 0, 'is_complete_task': False, 'subtask_coverage': 0,
-                'checks': [{'code': 'build', 'status': 'fail', 'message': skipped['reason'],
-                            'start_ns': str(interval['start_ns']), 'end_ns': str(interval['end_ns'])}],
+                'checks': [
+                    {'code': 'build', 'status': 'fail', 'message': skipped['reason'],
+                     'start_ns': str(interval['start_ns']), 'end_ns': str(interval['end_ns'])},
+                    *self._reuse_checks(interval['start_ns'], interval['end_ns']),
+                ],
             })
         with self.adjuster._revision_lock(), self.files.lock(self.repo.path), self.files.lock(self.reports_path):
             fresh = self._refresh(self.vocabulary)
@@ -650,12 +765,12 @@ class DatasetWorkbench:
                 raise WorkbenchConflict('production inputs changed during quality checks')
             latest = self.files.read_json(self.reports_path) or {}
             if latest.get('key') == self.source_key:
-                return latest['reports']
+                return self._with_human_reviews(latest['reports'])
             if latest.get('key'):
                 self.files.write_json(self.root / 'quality_history' / f'{latest["key"]}.json', latest)
             with publish_job_output():
                 self.files.write_json(self.reports_path, {'key': self.source_key, 'reports': reports})
-        return reports
+        return self._with_human_reviews(reports)
 
     def decide(self, episode_id: str, key: str, decision: str,
                reviewer: str, reason: str, stage: str, acknowledge: bool) -> dict:
@@ -691,8 +806,13 @@ class DatasetWorkbench:
         return report
 
     def export_plan(self) -> dict:
-        reports = [report for report in self.reports() if report['status'] == 'passed']
-        return {'episodes': reports, 'source_key': reports[0]['source_key'] if reports else None,
+        reports = self.reports()
+        ready = [report for report in reports if report['export_eligibility']['method']]
+        blocked_human = [report for report in reports
+                         if (report.get('human_review') or {}).get('passed')
+                         and report['export_eligibility']['blocker']]
+        return {'episodes': ready, 'source_key': ready[0]['source_key'] if ready else None,
+                'blocked_human_episodes': blocked_human,
                 'fps': self.spec.fps, 'profile': self.export_profile.to_dict(),
                 'target': 'dataset_export/<version>',
                 'estimated_video_mbps_per_stream':
@@ -716,20 +836,29 @@ class DatasetWorkbench:
     def selected(self, key: str, ids: list[str], *, verify: bool = False):
         self.require_fragments()
         approved = {report['episode_id']: report for report in self.reports()
-                    if report['status'] == 'passed'}
+                    if report['export_eligibility']['method']}
         if key != self.source_key or not ids or len(set(ids)) != len(ids) or not set(ids) <= approved.keys():
             raise WorkbenchConflict('select Episodes with a current acceptance decision')
         if not verify:
             return [approved[item] for item in ids]
         available = {episode.episode_id: episode for episode in self.built.episodes}
+        result = []
         for item in ids:
-            verified = self.episode_report(available[item])
-            if (verified['frame_sha256'] != approved[item]['frame_sha256']
-                    or any(check['status'] == 'fail' for check in verified['checks'])):
+            episode = available.get(item)
+            if episode is None:
+                raise WorkbenchConflict(f'{item}: no buildable Episode remains')
+            report = approved[item]
+            method = report['export_eligibility']['method']
+            verified = self.episode_report(episode)
+            if (verified['frame_sha256'] != report['frame_sha256']
+                    or self._blocking_export_checks(verified, human_review=method == 'human_review')):
                 raise WorkbenchConflict(f'{item}: video changed or quality checks failed')
-        return [replace(available[item], metadata={
-            **available[item].metadata, 'episode_acceptance': approved[item],
-        }) for item in ids]
+            acceptance = {**report, 'status': 'passed', 'quality_status': report['status'],
+                          'acceptance_method': method}
+            result.append(replace(episode, metadata={
+                **episode.metadata, 'episode_acceptance': acceptance,
+            }))
+        return result
 
     def exporter(self, episodes) -> DatasetExporter:
         sizes = dict(self.image_sizes)

@@ -5,6 +5,7 @@ import argparse
 import json
 from application.alignment.adjuster import AlignmentAdjuster
 from domain.adjustments import DEFAULT_ADJUSTMENT_REASON
+from domain.alignment.revision import GRID_SEMANTICS
 from infrastructure.persistence.alignment_revisions import RevisionConflict
 from domain.timeline import NS_PER_MS, ms_to_ns
 from application.jobs.execution import publish_job_output, report_job_result
@@ -34,7 +35,6 @@ def _make_adjustment(adjuster: AlignmentAdjuster, args):
         target_robot_timestamp_ns=target,
         base_revision=args.base_revision,
         group_id=args.group,
-        allow_individual_stereo_adjustment=args.allow_individual_stereo,
         reason=args.reason,
         created_by=args.operator)
 
@@ -43,12 +43,15 @@ def cmd_adjust(args) -> int:
     adjuster = _adjuster(args)
     if args.action == 'auto':
         with adjuster._revision_lock():
-            if adjuster.current_revision():
+            active = adjuster.store.current()
+            if active and active.manifest.get("grid_semantics") == GRID_SEMANTICS:
                 raise RevisionConflict('activate the automatic revision before rebuilding it')
             print('Matching all configured streams to the reference clock')
             result = adjuster.auto_result()
             with publish_job_output():
                 adjuster.materialize_auto()
+                if active:
+                    adjuster._switch_revision(0)
             print(json.dumps({'rows': len(result.rows), 'stats': result.stats}))
         return 0
     if args.action == 'revisions':
@@ -106,14 +109,12 @@ def cmd_adjust(args) -> int:
 
 def _add_adjust_args(parser: argparse.ArgumentParser) -> None:
     _add_profile(parser)
-    parser.add_argument('--scope', choices=['stream', 'stereo_group', 'source_group',
-                                            'wrist_group', 'camera_group'], required=True)
-    parser.add_argument('--stage', choices=['camera', 'robot'], default='robot',
-                        help='camera: wrist to endoscope; robot: all cameras to robot')
+    parser.add_argument('--scope', choices=['stereo_group'], default='stereo_group')
+    parser.add_argument('--stage', choices=['camera'], default='camera')
     parser.add_argument('--stream', required=True,
                         help='anchor stream id, e.g. endoscope.left')
     parser.add_argument('--group', default=None,
-                        help='group id for stereo_group/source_group scope')
+                        help='endoscope stereo group id')
     parser.add_argument('--sample', required=True, help='anchor sample id')
     parser.add_argument('--target-ns', type=int, default=None)
     parser.add_argument('--target-ms', default=None,
@@ -122,7 +123,6 @@ def _add_adjust_args(parser: argparse.ArgumentParser) -> None:
                         help='with --delta-ms: compute target = auto + delta')
     parser.add_argument('--delta-ms', default=None)
     parser.add_argument('--base-revision', type=int, default=None)
-    parser.add_argument('--allow-individual-stereo', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--reason', default=DEFAULT_ADJUSTMENT_REASON)
     parser.add_argument('--operator', default='')
 

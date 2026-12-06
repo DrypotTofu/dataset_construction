@@ -11,8 +11,9 @@ ARMS = (1, 2, 3, 4)
 DEFAULT_WARMUP_S = 1.5
 
 # --- Alignment -------------------------------------------------------------
-# Max wrist-camera nearest-frame error (ms) to keep a grid row (13.5 节).
+# Default maximum distance to the nearest robot-state sample.
 ALIGN_ERROR_THRESHOLD_MS = 15.0
+CAMERA_MATCH_GAP_NS = 33_000_000
 # p99 acceptance line for frame intervals: <= 2 frame periods.
 MAX_INTERVAL_P99_MS = 2.0 * GRID_PERIOD_MS
 

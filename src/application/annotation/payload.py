@@ -14,6 +14,9 @@ def document_payload(doc: AnnotationDocument, precision_strings: bool) -> dict:
                 interval[key] = str(interval[key])
         for event in data.get('events', ()):
             event['timestamp_ns'] = str(event['timestamp_ns'])
+        for segment in data['segments']:
+            if 'recovery_start_ns' in segment:
+                segment['recovery_start_ns'] = str(segment['recovery_start_ns'])
         if data.get('migrated_from'):
             migration = deepcopy(data['migrated_from'])
             trim = migration.get('trim')

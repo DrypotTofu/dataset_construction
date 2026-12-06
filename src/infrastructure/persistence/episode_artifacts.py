@@ -36,8 +36,9 @@ def write_episodes(out, adjuster, spec, result, doc, revision, *, compact_names=
         target.mkdir()
         atomic_write_json(target / 'ir.json',
                           episode.to_dict(include_chunks=False))
-        np.save(target / 'action_chunks.npy',
-                np.asarray([s.chunk for s in episode.samples], dtype=np.float32))
+        if episode.spec.chunk_steps > 1:
+            np.save(target / 'action_chunks.npy',
+                    np.asarray([s.chunk for s in episode.samples], dtype=np.float32))
         with open(target / 'state.csv', 'w', encoding='utf-8', newline='') as fh:
             writer = csv.writer(fh)
             writer.writerow(['index', 'timeline_timestamp_ns', *episode.state_spec.names])
