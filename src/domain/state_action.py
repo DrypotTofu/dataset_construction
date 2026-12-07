@@ -149,3 +149,99 @@ def active_mask(chunk: Iterable[Iterable[float]]) -> tuple[bool, ...]:
                 break
         mask.append(active)
     return tuple(mask)
+
+
+def _columns(names):
+    return tuple(f'arm{arm}_{name}' for arm in ARMS for name in names)
+
+
+_POSITION = _columns(['scope_position_' + c for c in 'xyz'])
+_QUAT = _columns(['orientation_' + c for c in 'wxyz'])
+_JAW = _columns(['gripper_angle'])
+_STATE = _columns([*('position_' + c for c in 'xyz'),
+                   *('orientation_' + c for c in 'wxyz'), 'gripper_angle'])
+
+
+def _extract(rows, columns, skip):
+    result = np.full((len(rows), len(columns)), np.nan)
+    for i, row in enumerate(rows):
+        if not skip[i]:
+            try:
+                result[i] = [_value(row, key) for key in columns]
+            except (TypeError, ValueError) as exc:
+                raise StateActionError(f'row {i}: {exc}') from exc
+    return result
+
+
+def _bad_rows(rows, bad_robot):
+    if bad_robot is None:
+        return np.zeros(len(rows), dtype=bool)
+    mask = np.asarray(bad_robot, dtype=bool)
+    if mask.shape != (len(rows),):
+        raise ValueError('expected one bad_robot flag per row')
+    return mask
+
+
+def batch_row_states(rows, bad_robot=None):
+    """Return base-frame states, with NaNs for masked rows."""
+    return _extract(rows, _STATE, _bad_rows(rows, bad_robot))
+
+
+def batch_row_actions(rows, bad_robot=None):
+    """Return actions for adjacent pairs with two valid robot samples."""
+    bad = _bad_rows(rows, bad_robot)
+    pairs = ~(bad[1:] | bad[:-1])
+    actions = np.full((len(pairs), len(ARMS), ACTION_DIM_PER_ARM), np.nan)
+    if pairs.any():
+        needed = np.zeros(len(rows), dtype=bool)
+        needed[:-1] |= pairs
+        needed[1:] |= pairs
+        pos = _extract(rows, _POSITION, ~needed).reshape(-1, len(ARMS), 3)
+        quat = _extract(rows, _QUAT, ~needed).reshape(-1, len(ARMS), 4)
+        norms = np.linalg.norm(quat, axis=-1, keepdims=True)
+        if np.any(norms == 0):
+            raise StateActionError('zero quaternion')
+        w, x, y, z = np.moveaxis(quat / norms, -1, 0)
+        matrices = np.stack((
+            1 - 2 * (y*y + z*z), 2 * (x*y - z*w), 2 * (x*z + y*w),
+            2 * (x*y + z*w), 1 - 2 * (x*x + z*z), 2 * (y*z - x*w),
+            2 * (x*z - y*w), 2 * (y*z + x*w), 1 - 2 * (x*x + y*y),
+        ), axis=-1).reshape(-1, len(ARMS), 3, 3)
+        relative = matrices[:-1].swapaxes(-1, -2) @ matrices[1:]
+        actions[..., :3] = np.diff(pos, axis=0)
+        actions[..., 3:9] = relative[..., :2].swapaxes(-1, -2).reshape(len(pairs), len(ARMS), 6)
+        jaws = _extract(rows[:-1], _JAW, ~pairs)
+        actions[..., 9] = np.clip((jaws - JAW_LO) / (JAW_HI - JAW_LO), 0, 1)
+        actions[~pairs] = np.nan
+    return actions.reshape(len(pairs), ACTION_DIM)
+
+
+def batch_active_masks(actions, chunk_steps=1):
+    """Compute activity for every complete overlapping action window."""
+    if chunk_steps < 1:
+        raise ValueError('chunk_steps must be positive')
+    arms = np.asarray(actions, dtype=np.float64).reshape(-1, len(ARMS), ACTION_DIM_PER_ARM)
+    first, second = arms[..., 3:6], arms[..., 6:9]
+    n1 = np.linalg.norm(first, axis=-1, keepdims=True)
+    b1 = first / np.where(n1 < 1e-9, 1, n1)
+    orthogonal = second - (b1 * second).sum(axis=-1, keepdims=True) * b1
+    n2 = np.linalg.norm(orthogonal, axis=-1, keepdims=True)
+    b2 = orthogonal / np.where(n2 < 1e-9, 1, n2)
+    trace = b1[..., 0] + b2[..., 1] + np.cross(b1, b2)[..., 2]
+    angles = np.degrees(np.arccos(np.clip((trace - 1) / 2, -1, 1)))
+    rotating = (n1[..., 0] >= 1e-9) & (n2[..., 0] >= 1e-9) & (angles > MASK_ROT_DEG)
+    distances = np.linalg.norm(arms[..., :3], axis=-1)
+    active = (distances > MASK_POS_MM) | rotating
+    # Scalar dot products and batched reductions can round differently
+    # immediately either side of the strict activity thresholds.
+    boundary = (np.isclose(distances, MASK_POS_MM, rtol=1e-14, atol=0)
+                | np.isclose(angles, MASK_ROT_DEG, rtol=0, atol=1e-10))
+    for step, arm in zip(*np.nonzero(boundary)):
+        values = arms[step, arm]
+        active[step, arm] = (np.linalg.norm(values[:3]) > MASK_POS_MM
+                             or _rot6d_angle_deg(values[3:9]) > MASK_ROT_DEG)
+    if chunk_steps == 1:
+        return active
+    if len(active) < chunk_steps:
+        return active[:0]
+    return np.lib.stride_tricks.sliding_window_view(active, chunk_steps, axis=0).any(axis=-1)

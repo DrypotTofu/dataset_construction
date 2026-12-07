@@ -29,6 +29,7 @@ from pathlib import Path
 from infrastructure.config.acquisition import iter_camera_sources, load_config
 from infrastructure.config.service_logging import ACQUISITION_LOG_REDIRECTED
 from infrastructure.acquisition.capture_status import read_capture_status
+from infrastructure.persistence.session_reader import load_session_json
 from infrastructure.process.process_tree import (
     KILL_WAIT_S, WindowsProcessTree, kill_process_tree, process_group_kwargs,
 )
@@ -44,6 +45,7 @@ SIZE_SAMPLE_S = 3.0           # how often the session folder is measured
 MARK_SESSION = '=== ACQ SESSION '
 MARK_STARTED = '=== ACQ RECORDING STARTED'
 MARK_STOPPED = '=== ACQ RECORDING STOPPED'
+MARK_AUDIT = '=== ACQ AUDIT '
 # Failure signatures inside the acquisition log: the session keeps running on
 # the remaining sources, so without surfacing these the operator sees
 # "recording" while a camera silently contributed zero frames.
@@ -79,6 +81,8 @@ class AcquisitionJob:
         self.exit_code: int | None = None
         self.state = 'starting'
         self.error: str | None = None
+        self._audit: dict | None = None
+        self._audit_marker: dict[str, str] = {}
         self._last_size = 0
         self._last_size_at: float | None = None
         self._size_scan_completed = -float('inf')
@@ -104,6 +108,7 @@ class AcquisitionJob:
 
     def _watch(self) -> None:
         code = self.proc.wait()
+        self.refresh()
         with self._lock:
             if self._process_tree is not None:
                 try:
@@ -113,9 +118,19 @@ class AcquisitionJob:
                     logger.warning('Could not clean up recorder workers: %s', exc)
                 finally:
                     self._process_tree.close()
+            metadata = load_session_json(self.session_dir) if self.session_dir is not None else {}
+            audit = metadata.get('capture_audit')
+            if isinstance(audit, dict):
+                self._audit = audit
             self.exit_code = code
             self.stopped_at = self.stopped_at or time.time()
-            if self.state != 'error':
+            if code == 2 and self._audit and self._audit.get('ok') is False:
+                self.state = 'error'
+                self.error = f"采后审查未通过（发现 {self._audit['error_count']} 项错误，数据已保留）"
+            elif code == 2 and self._audit_marker.get('status') == 'fail':
+                self.state = 'error'
+                self.error = '采后审查未通过（结构化结果不可读，请查看日志；数据已保留）'
+            elif self.state != 'error':
                 self.state = 'done' if code == 0 else 'error'
                 if code != 0 and not self.error:
                     self.error = f'采集进程退出码 {code}（详见日志）'
@@ -242,6 +257,9 @@ class AcquisitionJob:
                             self.state = 'recording'
                 elif line.startswith(MARK_STOPPED):
                     self._log_stops += 1
+                elif line.startswith(MARK_AUDIT):
+                    self._audit_marker = dict(token.split('=', 1) for token in line[len(MARK_AUDIT):].split()
+                                              if '=' in token)
                 elif line.strip().startswith('[recording]'):
                     for tok in line.split()[1:]:
                         if '=' in tok:
@@ -291,6 +309,7 @@ class AcquisitionJob:
                                if self._mb_per_s is not None else None),
                 'samples': dict(self._samples),
                 'warnings': list(self._warnings),
+                'audit': self._audit,
                 'stdin_failsafe': self.stdin_failsafe,
                 'stop_file': str(self.stop_file),
                 'log': str(self.log_path),
@@ -408,7 +427,7 @@ def start_recording(cfg: Path, session_name: str, log_dir: Path,
     base_argv = [sys.executable, '-u', '-m', 'interfaces.cli.manual_acquisition',
                  '--config', str(cfg), '--name', session_name,
                  '--stop-file', str(stop_file)]
-    env = dict(os.environ, **{ACQUISITION_LOG_REDIRECTED: '1'})
+    env = dict(os.environ, PYTHONIOENCODING='utf-8', **{ACQUISITION_LOG_REDIRECTED: '1'})
     with log_path.open('w', encoding='utf-8') as logf:
         # stdin pipe = fail-safe stop channel; some environments (service
         # accounts, sandboxes) cannot create pipes — fall back to no stdin

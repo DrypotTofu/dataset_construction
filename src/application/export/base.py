@@ -39,7 +39,10 @@ class DatasetExporter:
     name = 'base'
 
     def __init__(self, profile: ExportProfile, *,
-                 frame_roots: dict[str, Path] | None = None):
+                 frame_roots: dict[str, Path] | None = None,
+                 session_frame_roots: dict[str, dict[str, Path]] | None = None):
+        self.session_frame_roots = {session: {stream: Path(root).resolve() for stream, root in roots.items()}
+                                    for session, roots in (session_frame_roots or {}).items()}
         self.profile = profile
         self.frame_roots = {str(k): Path(v).resolve()
                             for k, v in (frame_roots or {}).items()}
@@ -72,15 +75,18 @@ class DatasetExporter:
     def export(self, episodes: list[EpisodeIR], out: Path) -> dict[str, Any]:
         raise NotImplementedError
 
+    def _frame_root(self, episode: EpisodeIR, stream_id: str) -> Path:
+        root = self.session_frame_roots.get(episode.session_id, {}).get(stream_id, self.frame_roots.get(stream_id))
+        if root is None:
+            raise FileNotFoundError(f'no frame root configured for {episode.session_id}/{stream_id}')
+        return root
+
     def _frame_path(self, episode: EpisodeIR, sample, stream_id: str) -> Path:
         frame = sample.frames.get(stream_id)
         if frame is None:
             raise FileNotFoundError(
                 f'{episode.episode_id}: no frame reference for {stream_id}')
-        root = self.frame_roots.get(stream_id)
-        if root is None:
-            raise FileNotFoundError(
-                f'no frame root configured for stream {stream_id!r}')
+        root = self._frame_root(episode, stream_id)
         path = (root / frame.filename).resolve()
         if not path.is_relative_to(root):
             raise ValueError(f'frame reference outside configured root: {frame.filename}')

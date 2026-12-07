@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from infrastructure.persistence.atomic_io import atomic_write_json, read_json
-from infrastructure.persistence.input_snapshot import input_snapshot
+from infrastructure.persistence.input_snapshot import input_snapshot, snapshot_matches
+from infrastructure.persistence.alignment_meta import read_meta
 
 
 
@@ -86,13 +87,31 @@ class LineageRecord:
 
 def write_lineage(path: str | Path, record: ArtifactRecord,
                   parents: list[ArtifactRecord] | None = None) -> Path:
-    return atomic_write_json(path, LineageRecord(
-        session_id=record.session_id, artifact=record,
-        parents=list(parents or [])).to_dict())
+    data = LineageRecord(record.session_id, record, list(parents or [])).to_dict()
+    for entry in [data['artifact'], *data['parents']]:
+        for key in ('job_id', 'created_at', 'code_version', 'config_hash', 'annotation_revision'):
+            if not entry[key]:
+                del entry[key]
+    return atomic_write_json(path, data, compact=True)
+
+
+def write_lineage_index(path: Path, version: Path) -> Path:
+    if version.resolve().parent != path.parent.resolve():
+        raise ValueError('lineage index must point to a sibling version')
+    return atomic_write_json(path, {'version': version.name}, compact=True)
 
 
 def read_lineage(path: str | Path) -> LineageRecord | None:
-    data = read_json(path)
+    path = Path(path)
+    if path.name == 'lineage.json' and (path.parent / 'meta.json').is_file():
+        data = read_meta(path.parent)['lineage']
+    else:
+        data = read_json(path)
+    if data and 'version' in data:
+        target = (path.parent / data['version']).resolve()
+        if target.parent != path.parent.resolve():
+            raise ValueError('invalid lineage index target')
+        data = read_json(target / 'lineage.json')
     return LineageRecord.from_dict(data) if data else None
 
 
@@ -111,7 +130,7 @@ def read_stale(session_dir: str | Path) -> dict[str, Any] | None:
             lineage = read_lineage(sidecar)
             if lineage:
                 if (lineage.artifact.alignment_revision != current['alignment_revision']
-                        or lineage.artifact.extra.get('inputs') != current):
+                        or not snapshot_matches(root, lineage.artifact.extra.get('inputs'), current)):
                     pending.append(name)
             elif artifact.exists():
                 pending.append(name)
@@ -120,7 +139,7 @@ def read_stale(session_dir: str | Path) -> dict[str, Any] | None:
         if lineage is None:
             if name in marked and (root / name).exists():
                 pending.append(name)
-        elif lineage.artifact.extra.get('inputs') != current:
+        elif not snapshot_matches(root, lineage.artifact.extra.get('inputs'), current):
             pending.append(name)
     if not pending:
         return None

@@ -10,7 +10,7 @@ from domain.fingerprints import sha256_json
 from infrastructure.persistence.atomic_io import file_lock
 from application.jobs.execution import current_job_id, publish_job_output
 from infrastructure.persistence.input_snapshot import input_snapshot
-from infrastructure.persistence.lineage import ArtifactRecord, read_lineage, write_lineage
+from infrastructure.persistence.lineage import ArtifactRecord, read_lineage, write_lineage, write_lineage_index
 from interfaces.cli.session import _job_params
 
 
@@ -50,7 +50,7 @@ def _artifact_output(args, adjuster, doc, snapshot, kind, *, check_publication=N
                             if input_snapshot(session) != snapshot:
                                 raise RevisionConflict('alignment or annotation changed before publication')
                             with publish_job_output():
-                                write_lineage(index_path, previous.artifact, previous.parents)
+                                write_lineage_index(index_path, target)
                 yield target, None
                 return
             raise FileExistsError(f'{target} exists with different inputs')
@@ -67,10 +67,13 @@ def _artifact_output(args, adjuster, doc, snapshot, kind, *, check_publication=N
                     **common),
                 ArtifactRecord(kind='annotation', path=str(annotation.path), **common),
             ]
+            extra = {'key': key, 'inputs': snapshot}
+            if parameters and 'frame_digests' in parameters:
+                extra['frame_digests'] = parameters['frame_digests']
             record = ArtifactRecord(path=str(target), kind=kind, **common,
                                     config_hash=adjuster.config_hash,
                                     code_version=adjuster.code_version,
-                                    job_id=current_job_id(), extra={'key': key, 'inputs': snapshot})
+                                    job_id=current_job_id(), extra=extra)
             with adjuster._revision_lock(), file_lock(annotation.path):
                 if input_snapshot(session) != snapshot:
                     raise RevisionConflict('alignment or annotation changed before publication')
@@ -81,4 +84,4 @@ def _artifact_output(args, adjuster, doc, snapshot, kind, *, check_publication=N
                     write_lineage(stage / 'lineage.json', record, parents)
                     stage.rename(target)
                     if args.out is None:
-                        write_lineage(index_path, record, parents)
+                        write_lineage_index(index_path, target)

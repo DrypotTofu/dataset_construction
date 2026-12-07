@@ -13,9 +13,19 @@ from infrastructure.persistence.atomic_io import atomic_write_json
 
 
 def write_episodes(out, adjuster, spec, result, doc, revision, *, compact_names=False):
+    manifest_entries = write_episode_directories(out, result.episodes, compact_names=compact_names)
+    atomic_write_json(out / 'manifest.json', {
+        'schema_version': 1, 'session_id': adjuster.manifest.session_id,
+        'alignment_revision': revision, 'annotation_revision': doc.revision,
+        'spec': spec.to_dict(), 'episodes': manifest_entries, 'skipped': result.skipped,
+    })
+    return manifest_entries
+
+
+def write_episode_directories(out, episodes, *, compact_names=True):
     validated = []
     names = set()
-    for index, episode in enumerate(result.episodes):
+    for index, episode in enumerate(episodes):
         try:
             name = f'{index:06d}' if compact_names else path_component(episode.episode_id)
             validate_export_shapes(episode)
@@ -61,13 +71,4 @@ def write_episodes(out, adjuster, spec, result, doc, revision, *, compact_names=
             'subtask_id': episode.subtask_id,
             'validation_ok': validation.ok,
         })
-    atomic_write_json(out / 'manifest.json', {
-        'schema_version': 1,
-        'session_id': adjuster.manifest.session_id,
-        'alignment_revision': revision,
-        'annotation_revision': doc.revision,
-        'spec': spec.to_dict(),
-        'episodes': manifest_entries,
-        'skipped': result.skipped,
-    })
     return manifest_entries

@@ -10,6 +10,7 @@
   };
   const body = document.getElementById('workbench-body');
   const notice = document.getElementById('workbench-message');
+  const captureAudit = document.getElementById('workbench-capture-audit');
   const steps = [...document.querySelectorAll('[data-stage]')];
   const jobPanel = document.getElementById('workbench-job');
   const managedJobs = ['alignment-auto', 'adjust-apply', 'episode-quality', 'dataset-generate'];
@@ -28,6 +29,99 @@
     excluded: 'Episode 已排除',
     unreviewed: 'Episode 尚未验收',
   };
+  const diagnosticStreams = new Map([
+    ['endoscope.left', '左目内窥镜'], ['endoscope.right', '右目内窥镜'],
+    ['wrist.action', '腕部相机'], ['wrist.arm_1', '机械臂 1 腕部相机'],
+    ['wrist.arm_3', '机械臂 3 腕部相机'], ['robot.state', '机器人状态'],
+    ['robot.action', '机器人动作'], ['PC → PLC', '采集电脑 → 机器人控制器'],
+  ]);
+
+  function renderDiagnosticItem(entry, {seekFn, formatTime} = {}) {
+    const status = ['fail', 'warn', 'pass'].includes(entry.status) ? entry.status : 'warn';
+    const card = el('article', undefined, `diag-card ${status}`);
+    const header = el('div', undefined, 'diag-header');
+    const badge = status === 'pass' ? '通过' : entry.error_code ? `[${entry.error_code}]` :
+      status === 'fail' ? '错误' : '警告';
+    header.append(el('span', badge, 'diag-code'), el('strong', entry.title || badge));
+    if (entry.stream) header.append(el('span', diagnosticStreams.get(entry.stream) || entry.stream));
+    if (entry.count != null) {
+      const unit = entry.category === 'video' || entry.code === 'near_match_limit' ? '帧' : '项';
+      header.append(el('span', `共 ${entry.count} ${unit}`));
+    }
+    card.append(header);
+    if (entry.message) card.append(el('p', entry.message));
+    const metric = (text, raw) => text ?? (typeof raw === 'number' || typeof raw === 'string' ? raw : null);
+    const actual = metric(entry.actual_text, entry.actual);
+    const threshold = metric(entry.threshold_text, entry.threshold);
+    const metrics = [];
+    if (actual != null) metrics.push(`实际：${actual}`);
+    if (threshold != null) metrics.push(`阈值：${threshold}`);
+    if (metrics.length) card.append(el('p', metrics.join(' · '), 'diag-metrics'));
+    if (entry.suggestion) card.append(el('p', `处理建议：${entry.suggestion}`, 'diag-suggestion'));
+
+    if (typeof seekFn === 'function') {
+      const locations = (entry.samples || []).filter((sample) => sample.start_ns != null).slice(0, 5);
+      if (!locations.length && entry.start_ns != null) locations.push(entry);
+      if (locations.length) {
+        const jumps = el('div', undefined, 'diag-jumps');
+        locations.forEach((sample, index) => {
+          const timeLabel = formatTime ? formatTime(sample.start_ns) : `${sample.start_ns} ns`;
+          const jump = el('button', `${sample === entry ? `定位 #${index + 1}` : sample.label || `定位 #${index + 1}`} (${timeLabel})`);
+          jump.type = 'button';
+          jump.onclick = () => seekFn(sample.start_ns);
+          jumps.append(jump);
+        });
+        card.append(jumps);
+      }
+    }
+
+    const technical = el('details', undefined, 'diag-tech');
+    const {code, error_code, start_ns, end_ns, detail} = entry;
+    technical.append(el('summary', '技术详情'), el('pre', JSON.stringify({
+      code, error_code, start_ns, end_ns, actual: entry.actual, threshold: entry.threshold, detail,
+      samples: entry.samples,
+    }, null, 2)));
+    card.append(technical);
+    return card;
+  }
+
+  app.renderDiagnosticItem = renderDiagnosticItem;
+
+  function diagnosticList(entries, current, compact = false) {
+    const list = el('div', undefined, compact ? 'diag-list compact' : 'diag-list');
+    const editor = current.editor || current.cleaner;
+    const options = editor ? {seekFn: (ns) => seek(editor.index(ns)),
+                              formatTime: (ns) => fmtTime(editor.index(ns))} : {};
+    list.append(...entries.map((entry) => renderDiagnosticItem(entry, options)));
+    return list;
+  }
+
+  function setCaptureAudit(session, audit) {
+    if (!captureAudit || model?.session !== session) return;
+    const issues = audit?.issues || [];
+    captureAudit.hidden = !issues.length;
+    const key = JSON.stringify([session, issues]);
+    if (captureAudit.dataset?.audit === key) return;
+    if (captureAudit.dataset) captureAudit.dataset.audit = key;
+    captureAudit.replaceChildren();
+    captureAudit.open = audit?.ok === false;
+    if (!issues.length) return;
+    const summary = el('summary', `采后数据完整度审查（${audit.error_count} 项错误，${audit.warning_count} 项警告）`,
+      audit.ok ? 'warn' : 'err');
+    const list = el('div', undefined, 'diag-list compact');
+    list.append(...issues.map((issue) => renderDiagnosticItem(issue)));
+    captureAudit.append(summary, list);
+  }
+
+  function alignmentDiagnostics(container, current, quality, warnings) {
+    const issues = (quality?.issues || []).filter((entry) => entry.title && entry.status !== 'pass');
+    if (issues.length) container.append(diagnosticList(issues, current, true));
+    const shown = new Set(issues.map((entry) => entry.message));
+    for (const warning of warnings || []) {
+      if (!shown.has(warning)) container.append(el('p', warning, 'workbench-warn'));
+    }
+  }
+
   let model,
     playEnd = null;
 
@@ -281,6 +375,23 @@
           .filter((id) => selected.has(id) || !known.has(id)),
       );
     }
+    const schemeFields = ['format', 'format_version', 'episode_granularity',
+      'instruction_level', 'video_codec', 'on_invalid'];
+    const matches = data.schemes.filter((scheme) => schemeFields.every((field) => scheme[field] === data.profile[field]));
+    const preferred = `${data.profile.format}_${data.profile.episode_granularity}`;
+    const defaultScheme = (matches.find((scheme) => scheme.id === preferred) || matches[0])?.id || '';
+    const available = new Set(data.schemes.map((scheme) => scheme.id));
+    if (!defaultScheme) available.add('');
+    const previous = current.exportOptions;
+    const schemes = previous?.defaultScheme === defaultScheme
+      ? new Set([...previous.schemes].filter((id) => available.has(id))) : new Set([defaultScheme]);
+    current.exportOptions = {
+      defaultScheme,
+      schemes,
+      custom: previous?.custom || false,
+      outRoot: previous && previous.outRoot !== previous.defaultRoot ? previous.outRoot : data.export_root,
+      defaultRoot: data.export_root,
+    };
     current.export = data;
   }
 
@@ -336,6 +447,7 @@
       delta: 0,
     };
     model = current;
+    setCaptureAudit(session, null);
     playEnd = null;
     message('');
     render();
@@ -418,6 +530,8 @@
 
   function previewPlan(current, payload) {
     const streams = {};
+    const affected = payload.affected_stream_ids;
+    const affectedSet = Array.isArray(affected) && affected.length ? new Set(affected) : null;
     const robotRows = {};
     const {window_rows: rows} = payload;
     const joints = {};
@@ -436,6 +550,7 @@
         }
       }
       for (const [id, match] of Object.entries(row.streams)) {
+        if (affectedSet && !affectedSet.has(id)) continue;
         if (!streams[id]) streams[id] = {};
         streams[id][row.row] = match.sample_id || null;
       }
@@ -624,7 +739,7 @@
         ),
       );
     }
-    for (const warning of result.warnings) panel.append(el('p', warning, 'workbench-warn'));
+    alignmentDiagnostics(panel, current, result.quality, result.warnings);
     return panel;
   }
 
@@ -649,6 +764,10 @@
     const referenceLabel = status.ready ? '参考时间 · 双腕曝光中点' : '';
     body.append(actions(el('strong', stateLabel), el('span', referenceLabel)));
     if (!status.ready) {
+      if (state.nRows > 0) {
+        body.append(el('p', '当前会话已有对齐网格，但未通过当前规则校验。若网格由旧版规则生成，请点击「开始自动对齐」重新生成。' +
+          '若浏览器仍连接更新前的 Web 服务，请关闭旧启动窗口，重新启动 Web 平台，并刷新新端口的页面。', 'workbench-warn'));
+      }
       body.append(
         button('开始自动对齐', () => job(current, '/workbench/alignment/auto', {}), running),
       );
@@ -663,8 +782,7 @@
           : '对齐版本或质量报告需重新处理';
       body.append(el('p', warning, 'workbench-warn'));
     }
-    for (const warning of status.quality.warnings || [])
-      body.append(el('p', warning, 'workbench-warn'));
+    alignmentDiagnostics(body, current, status.quality, status.quality?.warnings);
 
     if (!activeStream(current)) {
       body.append(el('p', '当前会话没有可调整的内窥镜帧对'));
@@ -1047,27 +1165,7 @@
       const group = el('details');
       group.open = status !== 'pass';
       group.append(el('summary', `${title}（${checks.length}）`));
-      const issues = el('ul');
-      for (const check of checks) {
-        const row = el('li');
-        row.append(
-          button([check.stream, check.message].filter(Boolean).join(' · '), () =>
-            seek(current.editor.index(check.start_ns || item.start_ns)),
-          ),
-        );
-        if (check.actual != null || check.threshold != null)
-          row.append(
-            el(
-              'small',
-              ' 实际 ' +
-                JSON.stringify(check.actual) +
-                ' · 阈值 ' +
-                JSON.stringify(check.threshold),
-            ),
-          );
-        issues.append(row);
-      }
-      group.append(issues);
+      group.append(diagnosticList(checks, current));
       detail.append(group);
     }
     const source = el('details');
@@ -1216,13 +1314,8 @@
       const details = el('details');
       const blocker = entry.export_eligibility.blocker;
       details.append(el('summary', `人工审核通过 · ${entry.n_samples} 帧 · ${exportBlockers[blocker]}`));
-      if (['empty_episode', 'system_error'].includes(blocker)) {
-        const issues = el('ul');
-        for (const check of entry.export_eligibility.blocking_checks) {
-          issues.append(el('li', check.message));
-        }
-        details.append(issues);
-      }
+      const issues = entry.export_diagnostics || entry.export_eligibility.blocking_checks || [];
+      if (issues.length) details.append(diagnosticList(issues, current));
       details.append(button('查看质量验收', async () => {
         current.filter = 'all';
         current.qualitySelection = entry.episode_id;
@@ -1246,7 +1339,42 @@
     body.append(
       el('p', `预计编码视频约 ${estimate.toFixed(1)} MB · 保留 Episode IR 与 state/action 数据`),
     );
-    body.append(el('p', '每次生成写入独立版本目录。'));
+    const options = current.exportOptions;
+    const schemeList = el('div', undefined, 'export-schemes');
+    const schemes = options.defaultScheme ? data.schemes : [
+      { ...p, id: '', name: '会话当前方案', description: '沿用当前会话配置写入版本目录。' },
+      ...data.schemes,
+    ];
+    const boxes = new Map();
+    for (const scheme of schemes) {
+      const option = app.exportSchemeOption(scheme, options.schemes.has(scheme.id), (checked) => {
+        if (checked) {
+          if (scheme.id) options.schemes.delete('');
+          else options.schemes.clear();
+          options.schemes.add(scheme.id);
+        } else options.schemes.delete(scheme.id);
+        updateDestination();
+      });
+      boxes.set(scheme.id, option.querySelector('input'));
+      schemeList.append(option);
+    }
+    const destination = el('select');
+    destination.append(new Option(`会话目录（默认 ${data.target}）`, 'session'), new Option('自定义导出目录', 'custom'));
+    destination.onchange = () => {
+      options.custom = destination.value === 'custom';
+      updateDestination();
+    };
+    body.append(el('p', '导出方案（可多选）'), schemeList, actions(label('输出目标', destination)));
+    const outRoot = el('input', undefined, 'export-root-input');
+    outRoot.type = 'text';
+    outRoot.spellcheck = false;
+    outRoot.value = options.outRoot;
+    outRoot.setAttribute('aria-label', '自定义导出目录');
+    const customRoot = actions(el('span', '导出根目录'), outRoot);
+    const customHint = el('p', '指定方案时，输出到导出根目录下的「会话名 / 批次名」；会话版本目录仅适用于当前默认方案。');
+    body.append(customRoot, customHint);
+    const latestOut = current.lastExportOut || data.last_export?.out;
+    if (latestOut) body.append(el('p', `最近生成目录：${latestOut}`, 'export-path'));
     if (data.last_export) {
       const last = data.last_export;
       const detail = el('details');
@@ -1256,17 +1384,32 @@
       );
       body.append(detail);
     }
-    body.append(
-      button(
-        '生成数据集',
-        () =>
-          job(current, '/workbench/export', {
-            key: data.source_key,
-            episodes: selected.map((item) => item.episode_id),
-          }),
-        !selected.length || dirty(current) || busy(current, 'dataset-generate'),
-      ),
-    );
+    const generate = button('生成数据集', () => {
+      const requestBody = { key: data.source_key, episodes: selected.map((item) => item.episode_id) };
+      if (destination.value === 'custom') {
+        requestBody.schemes = [...options.schemes];
+        requestBody.out_root = options.outRoot.trim();
+      }
+      return job(current, '/workbench/export', requestBody);
+    });
+    function updateDestination() {
+      for (const [id, box] of boxes) box.checked = options.schemes.has(id);
+      const legacy = options.schemes.size === 1 && options.schemes.has(options.defaultScheme);
+      const profileOnly = options.schemes.has('');
+      const custom = !profileOnly && (!legacy || options.custom);
+      destination.options[0].disabled = !legacy;
+      destination.options[1].disabled = profileOnly;
+      destination.value = custom ? 'custom' : 'session';
+      customRoot.hidden = customHint.hidden = !custom;
+      generate.disabled = !selected.length || !options.schemes.size || dirty(current) ||
+        busy(current, 'dataset-generate') || (custom && !options.outRoot.trim());
+    }
+    outRoot.oninput = () => {
+      options.outRoot = outRoot.value;
+      updateDestination();
+    };
+    updateDestination();
+    body.append(generate);
   }
 
   function renderJob(current) {
@@ -1321,6 +1464,7 @@
           ? [button('仍要激活', () => forceActivate(current, result.revision),
             current.pendingWrite || busy(current, 'alignment-auto', 'adjust-apply'))] : []),
       ),
+      ...(entry.status === 'done' && entry.out ? [el('p', `输出目录：${entry.out}`, 'export-path')] : []),
       details,
     );
   }
@@ -1351,6 +1495,8 @@
       return;
     if (!current.lastJob || !terminal) current.lastJob = entry.id;
     if (!terminal) return renderJob(current);
+    if (entry.kind === 'dataset-generate' && entry.status === 'done') current.lastExportOut = entry.out;
+    renderJob(current);
     (async () => {
       if (entry.status === 'done') {
         if (entry.kind === 'adjust-apply' && entry.alignment && !entry.alignment.activated) {
@@ -1372,15 +1518,26 @@
   });
 
   document.addEventListener('keydown', (event) => {
-    if (event.target.matches('input, select, textarea, [contenteditable]')) return;
+    if (event.defaultPrevented || event.isComposing ||
+        document.querySelector('dialog[open], #batch-export-dialog:not([hidden]), #pipe-dialog:not([hidden]), #root-dialog:not([hidden]), #acq-dialog:not([hidden])')) return;
+    if (event.target.closest?.('input, select, textarea, [contenteditable]')) return;
     const editor =
       model?.stage === 'cleaning'
         ? model.cleaner
         : model?.stage === 'annotations'
           ? model.editor
           : null;
-    if (!editor || !event.ctrlKey) return;
+    if (!editor) return;
     const key = event.key.toLowerCase();
+    if (model.stage === 'annotations' && editor.splitPoints !== null &&
+        !event.ctrlKey && !event.metaKey && !event.altKey && (key === 'm' || key === 'backspace')) {
+      event.preventDefault();
+      if (event.repeat) return;
+      if (key === 'm') editor.insertSplitPoint(editor.api.row());
+      else editor.deleteSplitPoint();
+      return;
+    }
+    if (!event.ctrlKey) return;
     if (key === 'z' || key === 'y') {
       event.preventDefault();
       const redo = key === 'y' || event.shiftKey;
@@ -1398,6 +1555,7 @@
   app.workbench = {
     open,
     canLeave,
+    setCaptureAudit,
     focusJob(entry) {
       model.lastJob = entry.id;
       model.logOpen = true;

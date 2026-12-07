@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from itertools import pairwise
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from domain.alignment.columns import stream_column_key
 from domain.constants import CAMERA_MATCH_GAP_NS
@@ -50,10 +50,13 @@ def update_camera_matches(rows: list[dict], stream_ids: Iterable[str]) -> list[d
 
 def reused_frame_count(rows: list[dict], stream_ids: Iterable[str]) -> int:
     """Count rows that reuse any camera's previous frame within the interval."""
+    return sum(1 for _ in reused_frame_rows(rows, stream_ids))
+
+
+def reused_frame_rows(rows: list[dict], stream_ids: Iterable[str]) -> Iterator[dict]:
+    """Yield rows that reuse any camera's previous frame within the interval."""
     fields = [stream_column_key(stream_id) + '.source_sample_id' for stream_id in stream_ids]
-    count = 0
     for previous, current in pairwise(rows):
         if any(current.get(field) not in (None, '') and current[field] == previous.get(field)
                for field in fields):
-            count += 1
-    return count
+            yield current

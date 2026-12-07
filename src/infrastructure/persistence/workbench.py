@@ -13,7 +13,9 @@ from infrastructure.config.vocabulary_catalog import VocabularyCatalog
 from infrastructure.exporters import create_exporter
 from infrastructure.persistence.alignment_workspace import create_alignment_adjuster
 from infrastructure.persistence.annotations import AnnotationRepository, V2_REL
-from infrastructure.persistence.atomic_io import atomic_write_json, file_lock, read_json, sha256_file
+from infrastructure.persistence.alignment_meta import metadata_files, read_meta, matches_file, reviewed_alignment_key
+from infrastructure.persistence.atomic_io import file_lock, read_json, file_fingerprint
+from infrastructure.persistence.workbench_state import WorkbenchState
 from infrastructure.persistence.input_snapshot import input_snapshot
 from infrastructure.video.quality import inspect_frame
 
@@ -21,12 +23,17 @@ from infrastructure.video.quality import inspect_frame
 class LocalWorkbenchFiles:
     def __init__(self, session: Path):
         self.session = session
+        self.state = WorkbenchState(session)
 
     def create_adjuster(self, profile):
         return create_alignment_adjuster(self.session, profile=profile)
 
     def annotation(self, *, timeline=None, vocabulary=None):
         return AnnotationRepository(self.session, timeline=timeline, vocabulary=vocabulary)
+
+    def alignment_key(self, directory, inputs):
+        review = {} if 'meta.json' in inputs['derived'] else self.state.read('alignment_review') or {}
+        return reviewed_alignment_key(self.session, directory, inputs, review)
 
     def input_snapshot(self):
         return input_snapshot(self.session)
@@ -46,9 +53,11 @@ class LocalWorkbenchFiles:
     load_vocabulary = staticmethod(load_formal_vocabulary)
     create_exporter = staticmethod(create_exporter)
     read_json = staticmethod(read_json)
-    write_json = staticmethod(atomic_write_json)
+    read_meta = staticmethod(read_meta)
+    metadata_files = staticmethod(metadata_files)
+    matches_file = staticmethod(matches_file)
     lock = staticmethod(file_lock)
-    sha256_file = staticmethod(sha256_file)
+    fingerprint = staticmethod(file_fingerprint)
     inspect_frame = staticmethod(inspect_frame)
     read_grid = staticmethod(load_grid_rows)
 

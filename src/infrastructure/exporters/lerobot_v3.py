@@ -1,6 +1,8 @@
 """Export Episode IR using the LeRobotDataset v3 writer."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import gc
 import logging
 import os
@@ -12,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from domain.constants import ARMS
+from infrastructure.video.quality import read_rgb as _read_rgb
 from application.export.base import DatasetExporter, ExportPlan
 from application.export.profiles import ExportProfile
 from application.export.validation import InvalidDataError, validate_export_plan
@@ -142,27 +145,34 @@ class LeRobotV3Exporter(DatasetExporter):
                 'episodes': len(prepared), 'frames': total,
                 'tasks': plan.tasks, 'policy_reports': reports}
 
+    def _frame(self, episode, sample):
+        frame: dict[str, Any] = {
+            'task': episode.instruction,
+            'observation.state': np.asarray(sample.state, dtype=np.float32),
+            'observation.active_mask': np.asarray(sample.active_mask,
+                                                  dtype=bool),
+            'action': np.asarray(sample.action, dtype=np.float32),
+        }
+        for stream_id, (height, width) in self.profile.image_sizes.items():
+            path = self._frame_path(episode, sample, stream_id)
+            rgb = _read_rgb(path)
+            if rgb.shape != (height, width, 3):
+                raise InvalidDataError(
+                    f'{episode.episode_id} sample {sample.index}: '
+                    f'{stream_id} image shape {rgb.shape} != {(height, width, 3)}')
+            frame[self.feature_key(stream_id)] = rgb
+        return frame
+
     def _save_episodes(self, dataset, episodes: list[EpisodeIR], image_archive: Path) -> int:
         total = 0
         for episode in episodes:
-            for sample in episode.samples:
-                frame: dict[str, Any] = {
-                    'task': episode.instruction,
-                    'observation.state': np.asarray(sample.state, dtype=np.float32),
-                    'observation.active_mask': np.asarray(sample.active_mask,
-                                                          dtype=bool),
-                    'action': np.asarray(sample.action, dtype=np.float32),
-                }
-                for stream_id, (height, width) in self.profile.image_sizes.items():
-                    path = self._frame_path(episode, sample, stream_id)
-                    rgb = _read_rgb(path)
-                    if rgb.shape != (height, width, 3):
-                        raise InvalidDataError(
-                            f'{episode.episode_id} sample {sample.index}: '
-                            f'{stream_id} image shape {rgb.shape} != {(height, width, 3)}')
-                    frame[self.feature_key(stream_id)] = rgb
-                dataset.add_frame(frame)
-                total += 1
+            with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+                for start in range(0, len(episode.samples), 16):
+                    pending = [pool.submit(self._frame, episode, sample)
+                               for sample in episode.samples[start:start + 16]]
+                    for future in pending:
+                        dataset.add_frame(future.result())
+                        total += 1
             saved_images = []
             for stream_id in self.profile.image_sizes:
                 paths = dataset.episode_buffer[self.feature_key(stream_id)]
@@ -183,15 +193,6 @@ def _link_or_copy(source: str, target: str) -> None:
         os.link(source, target)
     except OSError:
         shutil.copyfile(source, target)
-
-
-def _read_rgb(path: Path) -> np.ndarray:
-    try:
-        from PIL import Image
-    except ImportError as exc:  # pragma: no cover
-        raise LeRobotExportError('Pillow is required to read frames') from exc
-    with Image.open(path) as image:
-        return np.asarray(image.convert('RGB'))
 
 
 def verify_roundtrip(root: str | Path, *, expected_frames: int | None = None,
@@ -233,6 +234,9 @@ def verify_roundtrip(root: str | Path, *, expected_frames: int | None = None,
     if expected_features and not len(dataset):
         report['problems'].append('cannot verify feature shapes without frames')
     expected_by_index = {}
+    expected_episode_index = {}
+    if expected_episode_tasks is not None and dataset.meta.total_episodes != len(expected_episode_tasks):
+        report['problems'].append('episode count does not match expected lengths')
     offset = 0
     for episode_index, (length, task) in enumerate(expected_episode_tasks or []):
         if type(length) is not int or length <= 0 or offset + length > len(dataset):
@@ -241,6 +245,7 @@ def verify_roundtrip(root: str | Path, *, expected_frames: int | None = None,
         for index in (offset, offset + length - 1):
             indices.add(index)
             expected_by_index[index] = task
+            expected_episode_index[index] = episode_index
         offset += length
     else:
         if expected_episode_tasks is not None and offset != len(dataset):
@@ -250,6 +255,8 @@ def verify_roundtrip(root: str | Path, *, expected_frames: int | None = None,
         report['sampled_indices'] = sorted(indices)
         for index in report['sampled_indices']:
             sample = dataset[index]
+            if index in expected_episode_index and int(sample['episode_index']) != expected_episode_index[index]:
+                report['problems'].append(f'frame {index}: incorrect episode boundary')
             if index in expected_by_index and sample.get('task') != expected_by_index[index]:
                 report['problems'].append(f'frame {index}: incorrect task mapping')
             for key, spec in (expected_features or {}).items():

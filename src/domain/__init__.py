@@ -16,6 +16,7 @@ Public surface::
         EpisodeSpec,                              # episode.py
     )
 """
+from domain.acquisition_audit import StreamAuditSeries, audit_middle_window
 from domain.adjustments import (
     AdjustmentError,
     AdjustmentScope,
@@ -28,6 +29,7 @@ from domain.annotations import (
     InstructionRef,
     SegmentAnnotation,
 )
+from domain.diagnostics import DIAGNOSTIC_CATALOG, DiagnosticSpec, lookup_diagnostic, make_diagnostic
 from domain.episode import EpisodeSpec, EpisodeSummary
 from domain.quality import Flags, QualityIssue, QualityReport
 from domain.session import ManifestError, SessionManifest
@@ -49,5 +51,6 @@ __all__ = [
     'ManualAdjustment', 'NS_PER_MS', 'NS_PER_S', 'QualityIssue', 'QualityReport',
     'SegmentAnnotation', 'SessionManifest', 'StreamSpec',
     'TimeRange', 'Timeline', 'TimelineError', 'TimelineSample', 'calculate_offset',
-    'ms_to_ns', 'ns_to_ms',
+    'ms_to_ns', 'ns_to_ms', 'DIAGNOSTIC_CATALOG', 'DiagnosticSpec',
+    'lookup_diagnostic', 'make_diagnostic', 'StreamAuditSeries', 'audit_middle_window',
 ]

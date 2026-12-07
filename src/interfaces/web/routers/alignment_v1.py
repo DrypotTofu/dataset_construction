@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 import hmac
 import secrets
+from collections import OrderedDict
+from threading import Lock
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Response
@@ -18,12 +20,13 @@ from pydantic import BaseModel, Field
 from infrastructure.persistence.session_reader import build_session_manifest
 from application.alignment.adjuster import AlignmentAdjuster, _row_summary
 from infrastructure.persistence.alignment_workspace import create_alignment_adjuster
-from infrastructure.persistence.alignment_inputs import load_camera_track
+from infrastructure.persistence.alignment_inputs import camera_sample_lookup, load_camera_track
 from infrastructure.persistence.alignment_revisions import RevisionConflict, RevisionError
 from infrastructure.config.profiles import default_processing_profile
 from application.jobs.execution import report_job_result
 from domain.adjustments import DEFAULT_ADJUSTMENT_REASON, AdjustmentError
 from domain.fingerprints import sha256_json
+from domain.paths import path_component
 from domain.timeline import MIN_TIMESTAMP_NS, MAX_TIMESTAMP_NS
 from infrastructure.process.job_execution import run_operation
 from infrastructure.persistence.lineage import read_stale
@@ -74,6 +77,41 @@ def create_router(index, profile=None) -> APIRouter:
     router = APIRouter(prefix='/api/v1', tags=['alignment-v1'])
     merged_profile = profile or default_processing_profile()
     frames = FrameService(index)
+    sample_lookups = OrderedDict()
+    sample_lookup_lock = Lock()
+
+    def preview_lookup(session_root, stream_id):
+        metadata_path = (session_root / path_component(stream_id) / 'metadata.csv').resolve()
+        if not metadata_path.is_relative_to(session_root):
+            raise ValueError('camera metadata outside session')
+        try:
+            stat = metadata_path.stat()
+            key = (session_root, stream_id, metadata_path, stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            key = None
+        try:
+            manifest_stat = (session_root / 'session.json').stat()
+            manifest_stamp = (manifest_stat.st_size, manifest_stat.st_mtime_ns)
+        except OSError:
+            manifest_stamp = None
+        with sample_lookup_lock:
+            cached = sample_lookups.get(key)
+            if cached is not None and cached[0] == manifest_stamp:
+                sample_lookups.move_to_end(key)
+                return cached[1]
+            try:
+                manifest = build_session_manifest(session_root)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            spec = manifest.require(stream_id)
+            if spec.modality != 'image' or key is None:
+                raise ValueError('camera metadata is unavailable')
+            lookup = camera_sample_lookup(session_root, spec)
+            sample_lookups[key] = (manifest_stamp, lookup)
+            sample_lookups.move_to_end(key)
+            if len(sample_lookups) > 64:
+                sample_lookups.popitem(last=False)
+            return lookup
 
     def preview_proof(adjuster: AlignmentAdjuster, body: AdjustmentIn) -> str:
         from infrastructure.persistence.workbench import create_dataset_workbench
@@ -149,7 +187,7 @@ def create_router(index, profile=None) -> APIRouter:
         try:
             spec = adjuster.manifest.require(stream_id)
             track = load_camera_track(adjuster.session_dir, spec)
-            _, position = adjuster._find_sample(stream_id, sample_id)
+            _, position = adjuster._find_sample(stream_id, sample_id, track=track)
             root = track.path.resolve()
             path = (root / track.filenames[position]).resolve()
         except (KeyError, ValueError) as exc:
@@ -163,27 +201,32 @@ def create_router(index, profile=None) -> APIRouter:
     @router.post('/sessions/{name}/alignment/preview/batch-bin')
     def preview_batch_bin(name: str, body: PreviewBatchIn):
         """Serve explicitly matched images without changing the active revision."""
-        adjuster = adjuster_for(name)
         try:
-            spec = adjuster.manifest.require(body.stream_id)
-            track = load_camera_track(adjuster.session_dir, spec)
-            track_root = track.path.resolve()
-            session_root = adjuster.session_dir.resolve()
+            data_root = index.root.resolve()
+            session_root = index.session_dir(name, root=data_root)
+            track_root, filenames, frame_positions, filename_positions = preview_lookup(
+                session_root, body.stream_id)
             if not track_root.is_relative_to(session_root):
                 raise HTTPException(404, 'image sample not found')
             samples = []
             for item in body.frames:
-                _, position = adjuster._find_sample(
-                    body.stream_id, item.sample_id, track=track)
-                path = (track_root / track.filenames[position]).resolve()
+                sample = item.sample_id.strip()
+                try:
+                    frame_index = int(sample)
+                except ValueError:
+                    position = filename_positions[sample]
+                else:
+                    position = frame_positions[frame_index]
+                path = (track_root / filenames[position]).resolve()
                 if not (path.is_relative_to(track_root) and path.is_file()
                         and path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.bmp', '.webp')):
                     raise HTTPException(404, 'image sample not found')
                 samples.append((item.row, path))
-            data = frames.sample_batch_bin(name, body.stream_id, samples, body.max_width)
+            data = frames.sample_batch_bin(name, body.stream_id, samples, body.max_width,
+                                           root=data_root)
         except HTTPException:
             raise
-        except (AdjustmentError, KeyError, ValueError) as exc:
+        except (KeyError, ValueError, OSError) as exc:
             raise HTTPException(404, 'image sample not found') from exc
         return Response(content=data, media_type='application/octet-stream',
                         headers={'Cache-Control': 'no-store'})

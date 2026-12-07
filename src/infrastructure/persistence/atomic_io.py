@@ -13,10 +13,11 @@ import io
 import json
 import logging
 import os
+import stat
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator, TextIO
+from typing import Any, BinaryIO, Iterable, Iterator, TextIO
 from uuid import uuid4
 
 
@@ -116,10 +117,48 @@ def atomic_write_text(path: str | Path, text: str, *,
 
 
 def atomic_write_json(path: str | Path, obj: Any, *, indent: int = 2,
-                      ensure_ascii: bool = False) -> Path:
-    text = json.dumps(obj, ensure_ascii=ensure_ascii, indent=indent,
-                      allow_nan=False)
+                      ensure_ascii: bool = False, compact: bool = False) -> Path:
+    if compact:
+        text = _compact_json(obj, ensure_ascii)
+    else:
+        text = json.dumps(obj, ensure_ascii=ensure_ascii, indent=indent, allow_nan=False)
     return atomic_write_text(path, text + '\n')
+
+
+def _compact_json(obj: Any, ensure_ascii: bool, depth: int = 0) -> str:
+    def dump(value):
+        return json.dumps(value, ensure_ascii=ensure_ascii, separators=(',', ':'), allow_nan=False)
+
+    if not isinstance(obj, (list, tuple, dict)) or not obj:
+        return dump(obj)
+    if depth and len(obj) <= 12:
+        line = dump(obj)
+        if len(line) <= 160:
+            return line
+    if isinstance(obj, dict):
+        parts = (dump(key if isinstance(key, str) else dump(key)) + ': ' + _compact_json(value, ensure_ascii, depth + 1)
+                 for key, value in obj.items())
+        left, right = '{', '}'
+    else:
+        parts = (_compact_json(value, ensure_ascii, depth + 1) for value in obj)
+        left, right = '[', ']'
+    pad = '  ' * depth
+    return left + '\n' + pad + '  ' + (',\n' + pad + '  ').join(parts) + '\n' + pad + right
+
+
+def file_fingerprint(path: str | Path) -> dict[str, int] | None:
+    try:
+        info = Path(path).stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return {'size': info.st_size, 'mtime_ns': info.st_mtime_ns}
+
+
+def file_fingerprints(root: Path, paths: Iterable[Path]) -> dict[str, dict[str, int]]:
+    return {path.relative_to(root).as_posix(): fingerprint for path in paths
+            if (fingerprint := file_fingerprint(path)) is not None}
 
 
 def read_json(path: str | Path, default: Any = None) -> Any:

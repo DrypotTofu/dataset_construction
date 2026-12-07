@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import statistics
 from datetime import datetime
+from hashlib import sha256
 from math import isfinite
 from pathlib import Path
 from typing import Any, ContextManager, Iterable, Protocol
@@ -26,7 +27,7 @@ import numpy as np
 from domain.alignment.camera_anchor import AlignmentResult, CameraTrack, camera_groups, endoscope_pairs
 from domain.alignment.columns import stream_column_key
 from domain.alignment.frame_quality import update_camera_matches
-from domain.alignment.matching import nearest_index
+from domain.alignment.matching import nearest_index, nearest_indices_batch
 from domain.alignment.revision import (
     GRID_SEMANTICS,
     SUPPORTED_GRID_SEMANTICS,
@@ -34,6 +35,7 @@ from domain.alignment.revision import (
     RevisionError,
     RevisionInfo,
     RevisionNotFound,
+    iter_timeline_rows,
     timeline_rows_from_grid,
 )
 from domain.adjustments import (
@@ -46,6 +48,7 @@ from domain.adjustments import (
     calculate_offset,
 )
 from domain.quality import Flags, QualityReport, severity
+from domain.diagnostics import lookup_diagnostic, make_diagnostic
 from domain.robot_signals import robot_row_arms
 from domain.session import SessionManifest
 from domain.timeline import NS_PER_MS, Timeline, TimeRange
@@ -58,6 +61,17 @@ REFERENCE_TIMELINE_ID = 'robot-reference-v1'
 
 def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec='seconds')
+
+
+def reference_grid_hash(timestamps) -> str:
+    return 'i64:' + sha256(np.asarray(timestamps, dtype=np.int64).tobytes()).hexdigest()
+
+
+def _matches_grid(expected, timestamps) -> bool:
+    if isinstance(expected, str) and expected.startswith('i64:'):
+        return expected == reference_grid_hash(timestamps)
+    # LEGACY-COMPAT(remove-after-v2): old grids used canonical JSON timestamp lists.
+    return expected == sha256_json(timestamps)
 
 
 def _flag_set(row: dict[str, Any]) -> set[str]:
@@ -90,12 +104,16 @@ class AlignmentWorkspace(Protocol):
     def align(self, manifest: SessionManifest, **options: Any) -> AlignmentResult: ...
     def load_camera(self, stream: StreamSpec) -> CameraTrack: ...
     def baseline_manifest(self) -> dict: ...
-    def save_baseline(self, rows: list[dict], timeline: list[dict], quality: dict,
+    def save_baseline(self, rows: list[dict], quality: dict,
                       manifest: dict) -> Path: ...
-    def write_lineage(self, current: RevisionInfo, previous: RevisionInfo | None) -> None: ...
+    def revision_lineage(self, revision: int, metadata: dict, previous: RevisionInfo | None) -> dict: ...
+    def matches_capture(self, manifest: dict, actual: dict) -> bool: ...
+    def prune_history(self) -> None: ...
+    def revision_profiles(self) -> dict: ...
+    def legacy_timeline(self, revision: int) -> list[dict] | None: ...
     def stale_artifacts(self, revision: int) -> list[str]: ...
-    def input_hashes(self, manifest: SessionManifest) -> dict[str, str]: ...
-    def capture_hashes(self) -> dict[str, str]: ...
+    def input_hashes(self, manifest: SessionManifest) -> dict[str, dict[str, int]]: ...
+    def capture_hashes(self) -> dict[str, dict[str, int]]: ...
     def rebuild_lock(self, timeout_s: float) -> ContextManager: ...
 
 
@@ -135,30 +153,25 @@ class AlignmentAdjuster:
         return self._auto
 
     def auto_timeline(self) -> Timeline:
-        grid = self.reference_rows(0)
-        rows = timeline_rows_from_grid(grid, self.manifest.stream_ids)
-        return Timeline.from_rows(rows,
-                                  reference_timeline_id=REFERENCE_TIMELINE_ID,
-                                  alignment_revision=0,
-                                  grid_size=len(grid))
+        return self.timeline_for_revision(0)
 
     def materialize_auto(self) -> Path:
         """Write the automatic baseline under ``alignment/auto`` (idempotent)."""
         result = self.auto_result()
 
-        timeline_rows = timeline_rows_from_grid(result.rows, self.manifest.stream_ids)
-        if not timeline_rows:
+        if not next(iter_timeline_rows(result.rows, self.manifest.stream_ids), None):
             raise ValueError('automatic alignment has no matched timeline samples')
         quality = self._quality_for(result)
-        return self.store.save_baseline(result.rows, timeline_rows, quality, {
+        return self.store.save_baseline(result.rows, quality, {
             'schema_version': 2,
             'session_id': self.manifest.session_id,
             'reference_timeline_id': REFERENCE_TIMELINE_ID,
             'grid_semantics': GRID_SEMANTICS,
-            'reference_grid_hash': sha256_json(result.grid_timestamps_ns),
+            'reference_grid_hash': reference_grid_hash(result.grid_timestamps_ns),
             'anchor_stream_id': self.anchor_stream_id,
             'offsets_ns': {},
             'stats': result.stats,
+            'config_summary': self.config_summary(),
             'config_hash': self.config_hash,
             'capture_sha256': self.store.capture_hashes(),
             'code_version': self.code_version,
@@ -177,6 +190,11 @@ class AlignmentAdjuster:
     def config_hash(self) -> str:
         return self.profile.hash or sha256_json(self.profile.data)
 
+    def config_summary(self) -> dict:
+        return {'target_fps': self._grid_fps(), 'max_match_gap_ns': self.max_match_gap_ns,
+                'reference_stream': self.profile.alignment['reference_stream'],
+                'required_robot_signals': list(self.required_robot_signals)}
+
     def matches_alignment_config(self, manifest: dict) -> bool:
         return (manifest.get('grid_semantics') == GRID_SEMANTICS
                 and manifest.get('config_hash') == self.config_hash)
@@ -190,8 +208,18 @@ class AlignmentAdjuster:
         return out
 
     def revisions_payload(self) -> list[dict[str, Any]]:
-        return [{**info.to_dict(), 'can_force': self._can_force_revision(info)}
-                for info in self.revisions()]
+        profiles = self.store.revision_profiles()
+        result = []
+        for info in self.revisions():
+            manifest = dict(info.manifest)
+            if manifest.get('config_hash') in profiles:
+                manifest.setdefault('config', profiles[manifest['config_hash']])
+            for field in ('capture_sha256', 'input_hashes'):
+                if field in manifest:
+                    manifest[field] = {name: sha256_json(value) if isinstance(value, dict) else value
+                                       for name, value in manifest[field].items()}
+            result.append({**info.to_dict(), 'manifest': manifest, 'can_force': self._can_force_revision(info)})
+        return result
 
     # -- sample lookup ----------------------------------------------------
     def _find_sample(self, stream_id: str, sample_id: str, *,
@@ -207,16 +235,13 @@ class AlignmentAdjuster:
         try:
             index = int(raw)
         except ValueError:
-            matches = [i for i, name in enumerate(track.filenames)
-                       if name == raw]
-            if not matches:
-                raise AdjustmentError(
-                    f'{stream_id}: unknown sample_id {sample_id!r}') from None
-            position = matches[0]
+            position = track.filename_positions.get(raw)
+            if position is None:
+                raise AdjustmentError(f'{stream_id}: unknown sample_id {sample_id!r}') from None
             return int(track.frame_indices[position]), position
-        positions = np.nonzero(track.frame_indices == index)[0]
-        if positions.size:
-            return index, int(positions[0])
+        position = track.frame_positions.get(index)
+        if position is not None:
+            return index, position
         raise AdjustmentError(
             f'{stream_id}: frame index {index} not present in metadata')
 
@@ -313,7 +338,7 @@ class AlignmentAdjuster:
         if start >= end:
             raise AdjustmentError('preview window does not overlap the adjusted timeline')
         before_window = before_rows[start:end]
-        projected = [nearest_index(after_times, int(t))[0] for t in before_times[start:end]]
+        projected = nearest_indices_batch(after_times, before_times[start:end])[0].tolist()
         after_window = [after.rows[i] for i in projected]
 
         frame_index = max(0, min(len(before_window) - 1, center - start))
@@ -337,6 +362,9 @@ class AlignmentAdjuster:
         warnings.extend(quality['warnings'])
 
         residual = self._residual_drift(adjustment, anchor_targets, warnings)
+        if residual and residual.get('issue'):
+            quality['issues'].append(residual['issue'])
+            quality['warnings'] = warnings
 
         return AdjustmentPreview(
             delta_ns=adjustment.delta_ns,
@@ -384,13 +412,20 @@ class AlignmentAdjuster:
             'alignment', 'manual', 'residual_drift_warning_ms', default=30.0))
             * NS_PER_MS))
         suspected = spread > threshold
+        result = {'anchors': deltas, 'spread_ns': spread,
+                  'threshold_ns': threshold, 'suspected': suspected}
         if suspected:
-            warnings.append(
-                f'首尾所需偏移相差 {spread / NS_PER_MS:.1f} ms，超过 '
-                f'{threshold / NS_PER_MS:.1f} ms：可能仍存在时钟漂移或非线性误差，'
-                '单次全局平移无法完全校正')
-        return {'anchors': deltas, 'spread_ns': spread,
-                'threshold_ns': threshold, 'suspected': suspected}
+            times = sorted(item['target_ns'] for item in deltas)
+            issue = make_diagnostic(
+                'residual_drift_suspected', stream=adjustment.anchor_stream_id,
+                start_ns=times[0], end_ns=times[-1],
+                samples=({'start_ns': timestamp} for timestamp in times),
+                actual=spread / NS_PER_MS, threshold=threshold / NS_PER_MS,
+                actual_text=f'{spread / NS_PER_MS:.1f} ms', threshold_text=f'{threshold / NS_PER_MS:.1f} ms',
+                message=f'首尾所需偏移相差 {spread / NS_PER_MS:.1f} ms，超过 {threshold / NS_PER_MS:.1f} ms。')
+            result['issue'] = {'severity': 'warning', **issue}
+            warnings.append(issue['message'])
+        return result
 
     # -- rebuild ----------------------------------------------------------
     def reference_rows(self, revision: int | None = None) -> list[dict[str, Any]]:
@@ -429,8 +464,7 @@ class AlignmentAdjuster:
             before_offsets = current_info.offsets_ns if current_info else {}
             after_offsets = adjustment.offsets()
             result = self._align_offsets(after_offsets)
-            timeline_rows = timeline_rows_from_grid(result.rows,
-                                                    self.manifest.stream_ids)
+            timeline_count = sum(1 for _ in iter_timeline_rows(result.rows, self.manifest.stream_ids))
             quality = self._quality_for(result, stage=adjustment.stage,
                                         base_rows=self.reference_rows(current))
             forced = force and quality['gate']['can_force']
@@ -441,7 +475,7 @@ class AlignmentAdjuster:
                 'source_schema': self.manifest.source_schema,
                 'reference_timeline_id': REFERENCE_TIMELINE_ID,
                 'grid_semantics': GRID_SEMANTICS,
-                'reference_grid_hash': sha256_json(result.grid_timestamps_ns),
+                'reference_grid_hash': reference_grid_hash(result.grid_timestamps_ns),
                 'anchor_stream_id': self.anchor_stream_id,
                 'base_revision': adjustment.base_revision,
                 'adjustment': adjustment.to_dict(),
@@ -449,7 +483,7 @@ class AlignmentAdjuster:
                 'previous_offsets_ns': {k: int(v) for k, v in before_offsets.items()},
                 'stats': result.stats,
                 'quality_ok': quality['ok'],
-                'config': self.profile.data,
+                'config_summary': self.config_summary(),
                 'config_hash': self.config_hash,
                 'code_version': self.code_version,
                 'job_id': current_job_id(),
@@ -459,9 +493,9 @@ class AlignmentAdjuster:
             }
             with publish_job_output():
                 info = self.store.write_revision(
-                    revision, grid_rows=result.rows, timeline_rows=timeline_rows,
-                    manifest=manifest, quality=quality)
-                self.store.write_lineage(info, current_info)
+                    revision, grid_rows=result.rows, timeline_count=timeline_count,
+                    manifest=manifest, quality=quality, forced=forced, profile=self.profile.data,
+                    lineage=self.store.revision_lineage(revision, manifest, current_info))
                 self.store.append_adjustment({
                     'schema_version': 1,
                     'event': 'apply',
@@ -477,21 +511,21 @@ class AlignmentAdjuster:
                 })
                 if activate and (quality['ok'] or forced):
                     info = self._switch_revision(revision)
+                else:
+                    self.store.prune_history()
             return info
 
     def _coverages(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
-        keys = {stream.stream_id: stream_column_key(stream.stream_id)
-                for stream in self.manifest.image_streams}
-        counts = dict.fromkeys(keys, 0)
-        valid_cameras = 0
-        for row in rows:
-            matches = {
-                stream_id: _as_bool(row.get(f'{key}.in_range')) and _as_bool(row.get(f'{key}.gap_ok'))
-                for stream_id, key in keys.items()
-            }
-            for stream_id, matched in matches.items():
-                counts[stream_id] += matched
-            valid_cameras += all(matches.values())
+        counts = {}
+        all_matched = np.ones(len(rows), dtype=bool)
+        for stream in self.manifest.image_streams:
+            key = stream_column_key(stream.stream_id)
+            in_range, gap_ok = f'{key}.in_range', f'{key}.gap_ok'
+            matched = np.fromiter((_as_bool(row.get(in_range)) and _as_bool(row.get(gap_ok))
+                                   for row in rows), dtype=bool, count=len(rows))
+            counts[stream.stream_id] = int(matched.sum())
+            all_matched &= matched
+        valid_cameras = int(all_matched.sum())
         n = len(rows)
         return {
             'coverage': sum(map(_row_valid, rows)) / n if n else 0.0,
@@ -509,41 +543,56 @@ class AlignmentAdjuster:
         invalid_rows = evaluated - valid_rows
         coverage = stats.get('coverage', 0.0)
         pose_coverage = pose_rows / evaluated if evaluated else 0.0
-        coverages = self._coverages(result.rows)
-        camera_ratio = coverages['camera_match_coverage']
+        camera_coverage = {sid: (evaluated - missing) / evaluated if evaluated else 0.0
+                           for sid, missing in stats['unpaired_camera_rows'].items()}
+        camera_ratio = min(camera_coverage.values(), default=0.0)
         min_coverage = float(self.profile.get('alignment', 'min_coverage',
                                               default=0.5))
         min_robot = self.profile.get('alignment', 'manual', 'min_robot_coverage', default=0.99)
         max_drop = self.profile.get('alignment', 'manual', 'max_coverage_drop', default=0.1)
-        camera_coverage = coverages['camera_coverage']
         baseline = self._coverages(base_rows) if base_rows is not None else None
         base = baseline['coverage'] if baseline is not None else None
         failures = []
         warnings: list[str] = []
+        issues = []
+
+        def add_issue(code, *, legacy_warning=False, **fields):
+            issue = make_diagnostic(code, **fields)
+            issues.append({'severity': 'error' if issue['status'] == 'fail' else 'warning', **issue})
+            if legacy_warning:
+                warnings.append(issue['message'])
+
+        def gate_failure(gate, code, actual, threshold, message):
+            failures.append(gate)
+            add_issue(code, legacy_warning=True, message=message, actual=actual, threshold=threshold,
+                      actual_text=f'{actual:.1%}', threshold_text=f'{threshold:.1%}')
+
         if pose_rows == 0 or pose_coverage < min_robot:
-            failures.append('robot_coverage')
-            warnings.append(f'robot coverage {pose_coverage:.1%} < required {min_robot:.1%}')
+            gate_failure('robot_coverage', 'robot_coverage_low', pose_coverage, min_robot,
+                         f'机器人有效覆盖率为 {pose_coverage:.1%}，要求至少 {min_robot:.1%}。')
         if valid_rows == 0 or coverage < min_coverage:
-            failures.append('min_coverage')
-            warnings.append(f'coverage {coverage:.1%} < required {min_coverage:.1%}')
+            gate_failure('min_coverage', 'min_coverage_low', coverage, min_coverage,
+                         f'整段有效率为 {coverage:.1%}，要求至少 {min_coverage:.1%}。')
         if base is not None and base - coverage > max_drop + 1e-12:
-            failures.append('coverage_drop')
-            warnings.append(f'coverage dropped from {base:.1%} to {coverage:.1%} '
-                            f'(max drop {max_drop:.1%})')
+            gate_failure('coverage_drop', 'coverage_drop_exceeded', base - coverage, max_drop,
+                         f'有效率从 {base:.1%} 降至 {coverage:.1%}，允许降幅为 {max_drop:.1%}。')
 
         flags: dict[str, int] = {}
         for row in result.rows:
             for flag in _flag_set(row):
                 flags[flag] = flags.get(flag, 0) + 1
 
-        if camera_ratio < 0.5:
-            warnings.append(
-                f'camera match validity {camera_ratio:.2%} is low')
+        if camera_coverage and camera_ratio < 0.5:
+            warnings.append(f'相机最低有效匹配率为 {camera_ratio:.2%}。')
         limit = float(self.profile.get('alignment', 'max_clock_residual_ms'))
-        clocks = {'PC to PLC': stats.get('clock_fit', {}), **stats.get('camera_clocks', {})}
+        clocks = {'PC → PLC': stats.get('clock_fit', {}), **stats.get('camera_clocks', {})}
         for name, clock in clocks.items():
-            if clock.get('residual_max_abs_ms', 0) > limit:
-                warnings.append(f'{name}: clock residual exceeds {limit:g} ms')
+            residual = clock.get('residual_max_abs_ms', 0)
+            if residual > limit:
+                add_issue('clock_residual_high', legacy_warning=True, stream=name,
+                          message=f'{name} 的时钟拟合残差为 {residual:.1f} ms，超过 {limit:.1f} ms。',
+                          actual=residual, threshold=limit, actual_text=f'{residual:.1f} ms',
+                          threshold_text=f'{limit:.1f} ms')
 
         report = QualityReport(metrics={
             'rows': evaluated,
@@ -585,13 +634,18 @@ class AlignmentAdjuster:
         }
         # Surface the strongest problems as explicit issues for the UI.  Edge
         # rows outside robot coverage are expected; the gate is coverage-based.
-        for flag, count in sorted(flags.items(), key=lambda kv: -kv[1])[:8]:
-            if severity(flag) == 'info':
+        for flag, count in sorted(flags.items(), key=lambda pair: (-pair[1], pair[0])):
+            level = severity(flag)
+            if level == 'info':
                 continue
-            payload['issues'].append({
-                'code': flag, 'severity': severity(flag),
-                'message': f'{flag}: {count} sample(s)', 'count': count,
-            })
+            code = {'invalid_state': 'invalid_samples_present', 'invalid_action': 'invalid_samples_present',
+                    'nan_value': 'non_finite', 'inf_value': 'non_finite'}.get(flag, flag)
+            spec = lookup_diagnostic(code)
+            add_issue(code, category='alignment', count=count,
+                      status=spec.default_status if spec else ('fail' if level == 'error' else 'warn'),
+                      actual=count, actual_text=f'{count} 个样本')
+            issues[-1]['code'] = flag
+        payload['issues'] = issues
         return payload
 
     def _stale_for_revision(self, revision: int) -> dict[str, Any] | None:
@@ -613,10 +667,10 @@ class AlignmentAdjuster:
             info = self.store.read_info(revision) if force_reason else self.store.require_usable(revision)
             if info.manifest.get('grid_semantics') not in SUPPORTED_GRID_SEMANTICS:
                 raise RevisionError('revision has an unsupported reference grid; rebuild it')
-            if info.manifest.get('reference_grid_hash') != sha256_json(
+            if not _matches_grid(info.manifest.get('reference_grid_hash'),
                     [int(row['timeline_timestamp_ns']) for row in self.reference_rows(revision)]):
                 raise RevisionConflict('revision reference timestamps no longer match its manifest')
-            if info.manifest.get('capture_sha256') != self.store.capture_hashes():
+            if not self.store.matches_capture(info.manifest, self.store.capture_hashes()):
                 raise RevisionConflict('revision uses different capture inputs; rebuild it')
             if force_reason and not info.quality_ok:
                 if not self._can_force_revision(info):
@@ -688,14 +742,15 @@ class AlignmentAdjuster:
     # -- annotation time mapping -----------------------------------------
     def timeline_for_revision(self, revision: int | None = None) -> Timeline:
         revision = self.current_revision() if revision is None else revision
-        if revision <= 0:
-            return self.auto_timeline()
-        rows = self.store.read_timeline_rows(revision)
-        return Timeline.from_rows(
-            rows, reference_timeline_id=REFERENCE_TIMELINE_ID,
-            alignment_revision=revision,
-            grid_size=int(self.store.read_info(revision).manifest.get(
-                'grid_size', len(rows))))
+        rows = self.store.legacy_timeline(revision)
+        if rows is None:
+            grid = self.reference_rows(revision)
+            rows = timeline_rows_from_grid(grid, self.manifest.stream_ids)
+            size = len(grid)
+        else:
+            size = len({row['timeline_timestamp_ns'] for row in rows})
+        return Timeline.from_rows(rows, reference_timeline_id=REFERENCE_TIMELINE_ID,
+                                  alignment_revision=revision, grid_size=size)
 
 
 # ---------------------------------------------------------------------------

@@ -26,7 +26,6 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import lru_cache
-from hashlib import sha256
 from itertools import islice
 from math import ceil
 from pathlib import Path
@@ -61,12 +60,15 @@ class FrameService:
     def cache_dir(self, root: Path) -> Path:
         return runtime_paths.preview_cache_dir(root)
 
+    def _source_cache(self, root: Path, session: str) -> Path:
+        cache_root = self.cache_dir(root).resolve()
+        session_cache = _contained(cache_root, cache_root / path_component(session))
+        return _contained(session_cache, session_cache / 'by_source')
+
     def snapshot(self, session: str) -> tuple[FrameGrid, Path]:
         root = self.index.root.resolve()
         grid = self.index.frame_grid(session, root=root)
-        digest = sha256(repr((grid.grid_path, grid.fingerprint)).encode()).hexdigest()[:24]
-        cache_root = self.cache_dir(root).resolve()
-        return grid, _contained(cache_root, cache_root / path_component(session) / digest)
+        return grid, self._source_cache(root, session)
 
     def jpeg(self, session: str, cam: str, row: int,
              max_width: int = DEFAULT_MAX_WIDTH) -> bytes:
@@ -75,8 +77,9 @@ class FrameService:
 
     @staticmethod
     def _jpeg(grid: FrameGrid, cache: Path, cam: str, row: int, max_width: int) -> bytes:
-        path = _preview_path(cache, cam, row, max_width)
-        return _jpeg_cached(path, _frame_source(grid, cam, row), max_width)
+        source = _frame_source(grid, cam, row)
+        path = _source_preview_path(cache, cam, source.name, max_width)
+        return _jpeg_cached(path, source, max_width)
 
     def _batch_jpegs(self, session: str, cam: str, rows: list[int],
                      max_width: int) -> list[tuple[int, bytes]]:
@@ -111,22 +114,22 @@ class FrameService:
 
     def sample_batch_bin(self, session: str, cam: str,
                          samples: list[tuple[int, Path]],
-                         max_width: int = DEFAULT_MAX_WIDTH) -> bytes:
+                         max_width: int = DEFAULT_MAX_WIDTH, *, root: Path | None = None) -> bytes:
         """Encode explicitly matched source samples for a manual-alignment preview.
 
-        Cache keys include the source path rather than the timeline row: the same
+        Cache keys include the source filename rather than the timeline row: the same
         row can point to different images in successive adjustment drafts.  The
         cache lives under the normal web-preview root, never under ``alignment/``.
         """
         if not samples:
             return struct.pack('<i', 0)
-        cache = self.cache_dir(self.index.root.resolve()) / session / 'samples'
+        cache = self._source_cache(self.index.root if root is None else root, session)
 
         def one(item: tuple[int, Path]):
             row, source = item
             try:
-                key = sha256(str(source.resolve()).encode('utf-8')).hexdigest()[:24]
-                path = cache / cam / f'w{int(max_width)}' / f'{key}.jpg'
+                source = source.resolve()
+                path = _source_preview_path(cache, cam, source.name, max_width)
                 return int(row), _jpeg_cached(path, source, max_width)
             except (IndexError, FileNotFoundError, OSError, ValueError, RuntimeError, cv2.error):
                 return None
@@ -154,12 +157,13 @@ class PreloadRegistry:
 
     def start(self, frames: FrameService, session: str) -> dict:
         grid, cache = frames.snapshot(session)
+        grid_key = (grid.grid_path, grid.fingerprint)
         cams = [cam for cam, column in grid.columns.items() if column in grid.rows]
         widths = {cam: PREVIEW_MAX_W for cam in cams}
         total = len(grid.rows)
         with self._lock:
             j = self._jobs.get(session)
-            if j and j['cache'] == cache and j['running']:
+            if j and j['cache'] == cache and j['grid_key'] == grid_key and j['running']:
                 return self._snapshot(j)
             if j:
                 j['cancel'].set()
@@ -167,6 +171,7 @@ class PreloadRegistry:
             j = {'running': True, 'current': 0,
                  'total': total * len(cams), 'cams': cams,
                  'segment': 0, 'segments': segments, 'error': None, 'cache': cache,
+                 'grid_key': grid_key,
                  'log_path': runtime_paths.log_dir(
                      'web', 'preload', runtime_paths.data_root_key(cache), 'preload.log'), 'cancel': threading.Event()}
             self._jobs[session] = j
@@ -217,18 +222,12 @@ class PreloadRegistry:
             _append_preload_log(j, j['error'])
             return
 
-        def cache_frame(item: tuple[str, int]) -> int:
+        def cache_frame(item: tuple[Path, tuple[Path, int, int]]) -> int:
             if j['cancel'].is_set():
                 return 0
-            cam, row = item
-            width = widths[cam]
+            path, (source, width, count) = item
             try:
-                path = _preview_path(cache, cam, row, width)
-                if _has_cached_jpeg(path):
-                    return 1
-                source = _frame_source(grid, cam, row)
-                _encode_preview_fname(path, source, width)
-                return int(_has_cached_jpeg(path))
+                return count if _ensure_cached_jpeg(path, source, width) else 0
             except (OSError, ValueError, RuntimeError, cv2.error):
                 return 0
 
@@ -248,7 +247,17 @@ class PreloadRegistry:
                     chunk = list(islice(frames, 4 * PRELOAD_WORKERS))
                     if not chunk:
                         break
-                    done = sum(_PRELOAD_EXECUTOR.map(cache_frame, chunk))
+                    batch: dict[Path, tuple[Path, int, int]] = {}
+                    for cam, row in chunk:
+                        width = widths[cam]
+                        try:
+                            source = _frame_source(grid, cam, row)
+                            path = _source_preview_path(cache, cam, source.name, width)
+                        except (OSError, ValueError, RuntimeError):
+                            continue
+                        first_source, first_width, count = batch.get(path, (source, width, 0))
+                        batch[path] = first_source, first_width, count + 1
+                    done = sum(_PRELOAD_EXECUTOR.map(cache_frame, batch.items()))
                     with self._lock:
                         j['current'] += done
         except Exception as e:  # noqa: BLE001 — never leave the job 'running'
@@ -287,12 +296,14 @@ def _frame_source(grid: FrameGrid, cam: str, row: int) -> Path:
     return _contained(grid.session_dir, grid.session_dir / path_component(cam) / grid.filename(cam, row))
 
 
-def _preview_path(cache: Path, cam: str, row: int, max_width: int) -> Path:
-    return _contained(cache, cache / path_component(cam) / f'w{int(max_width)}' / f'{int(row)}.jpg')
+def _source_preview_path(cache: Path, cam: str, filename: str, max_width: int) -> Path:
+    return _contained(cache, cache / path_component(cam) / f'w{int(max_width)}' /
+                      f'{path_component(filename)}.jpg')
 
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=_BATCH_WORKERS)
 _PRELOAD_EXECUTOR = ThreadPoolExecutor(max_workers=PRELOAD_WORKERS)
+_JPEG_LOCKS = tuple(threading.Lock() for _ in range(64))
 
 
 def _has_cached_jpeg(path: Path) -> bool:
@@ -306,8 +317,21 @@ def _has_cached_jpeg(path: Path) -> bool:
         return False
 
 
-@lru_cache(maxsize=2048)
 def _jpeg_cached(path: Path, source: Path, max_width: int) -> bytes:
+    with _JPEG_LOCKS[hash(path) % len(_JPEG_LOCKS)]:
+        return _jpeg_lru(path, source, max_width)
+
+
+def _ensure_cached_jpeg(path: Path, source: Path, max_width: int) -> bool:
+    with _JPEG_LOCKS[hash(path) % len(_JPEG_LOCKS)]:
+        if _has_cached_jpeg(path):
+            return True
+        _jpeg_lru(path, source, max_width)
+        return _has_cached_jpeg(path)
+
+
+@lru_cache(maxsize=2048)
+def _jpeg_lru(path: Path, source: Path, max_width: int) -> bytes:
     return _read_cached_jpeg(path) or _encode_preview_fname(path, source, max_width)
 
 
@@ -330,7 +354,7 @@ def _read_cached_jpeg(path: Path) -> bytes | None:
 def reset_frame_cache() -> None:
     """Drop the RAM JPEG cache (data-root switch: same session names may now
     resolve to different files, and the cached bytes belong to the old root)."""
-    _jpeg_cached.cache_clear()
+    _jpeg_lru.cache_clear()
 
 
 def cache_roots(index: SessionIndex) -> list[Path]:

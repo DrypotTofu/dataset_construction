@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -96,8 +97,13 @@ class AnnotationRepository:
             target = self.history_dir / f'v{current:04d}.json'
             if not target.exists():
                 atomic_write_json(target, json.loads(
-                    self.path.read_text(encoding='utf-8')))
-        atomic_write_json(self.path, saved.to_dict())
+                    self.path.read_text(encoding='utf-8')), compact=True)
+        atomic_write_json(self.path, saved.to_dict(), compact=True)
+        snapshots = sorted((path for path in self.history_dir.glob('v*.json')
+                            if re.fullmatch(r'v\d{4,}\.json', path.name)),
+                           key=lambda path: int(path.stem[1:]))
+        for path in snapshots[:-5]:
+            path.unlink()
         return saved
 
     # -- validation -------------------------------------------------------

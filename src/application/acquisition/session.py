@@ -84,6 +84,8 @@ class AcquisitionSession:
         self._main_sources_lock = threading.Lock()
         self._started_at_ns: int | None = None
         self._stopped_at_ns: int | None = None
+        self._recording_started_at_ns: int | None = None
+        self._recording_stopped_at_ns: int | None = None
         self._samples_written: dict[str, int] = {}
         self._lock = threading.Lock()
         self._main_thread_sources: dict[str, DataSource] = {}
@@ -221,6 +223,7 @@ class AcquisitionSession:
                     raise RuntimeError(f"No initial samples written for {', '.join(missing)}")
                 time.sleep(0.05)
 
+        self._recording_started_at_ns = self.clock.now_ns()
         main_thread_count = len(self._main_thread_sources)
         background_count = len(background_sources)
         logger.info('Session %s started: %d background source(s), %d main-thread source(s)',
@@ -267,6 +270,7 @@ class AcquisitionSession:
             self._shutdown_lock.release()
 
     def _stop_and_flush(self, timeout: float) -> None:
+        self._recording_stopped_at_ns = self.clock.now_ns()
         logger.info('Stopping session %s...', self.session_name)
 
         # Stop background sources FIRST so all in-flight samples are enqueued
@@ -365,6 +369,8 @@ class AcquisitionSession:
             'session_dir': str(self.session_dir),
             'started_at_ns': started_at_ns,
             'stopped_at_ns': stopped_at_ns,
+            'recording_started_at_ns': self._recording_started_at_ns,
+            'recording_stopped_at_ns': self._recording_stopped_at_ns,
             'started_at_beijing': ns_to_beijing_iso8601(started_at_ns) if started_at_ns else None,
             'stopped_at_beijing': ns_to_beijing_iso8601(stopped_at_ns) if stopped_at_ns else None,
             'duration_s': duration_s,
@@ -398,22 +404,25 @@ class AcquisitionSession:
                           'stereo_group', 'side', 'source_group', 'device_name', 'ip_address',
                           'calibration_ref', 'capture_delay_ns') if key in child}
                 stream['source_type'] = kind
+                for key in ('target_fps', 'trigger_fps', 'fps'):
+                    if (fps := child.get(key, source.get(key))) is not None:
+                        stream[key] = fps
                 stream['timestamp_kind'] = ('hws_capture_frame' if kind == 'hws_camera_process'
                                             else f"mvs_{source.get('timestamp_policy', 'exposure_end')}")
                 capture_streams.append(stream)
         if capture_streams:
-            failed = self.failed_sources()
             summary['capture_streams'] = capture_streams
-            if self.config.processing:
-                summary['capture_processing'] = self.config.processing
-            summary['capture_error'] = self.failure or (
-                f"Failed sources: {', '.join(failed)}" if failed else
-                'Capture has not been finalized' if stopped_at_ns is None else None)
-            if not summary['capture_error']:
-                empty = [src.name for src in self._sources.values()
-                         if src.get_writer_keys() and not samples_written.get(src.name)]
-                if empty:
-                    summary['capture_error'] = f"No samples written for {', '.join(empty)}"
+        if self.config.processing:
+            summary['capture_processing'] = self.config.processing
+        failed = self.failed_sources()
+        summary['capture_error'] = self.failure or (
+            f"Failed sources: {', '.join(failed)}" if failed else
+            'Capture has not been finalized' if stopped_at_ns is None else None)
+        if not summary['capture_error']:
+            empty = [src.name for src in self._sources.values()
+                     if src.get_writer_keys() and not samples_written.get(src.name)]
+            if empty:
+                summary['capture_error'] = f"No samples written for {', '.join(empty)}"
         self._save_metadata(self.session_dir / 'session.json', summary)
 
     def wait_until_stopped(self, duration: float | None = None) -> None:

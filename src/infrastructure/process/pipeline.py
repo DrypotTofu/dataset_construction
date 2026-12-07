@@ -103,7 +103,7 @@ class PipelineJobs:
                 'stage': (job.result or {}).get('stage'),
                 'progress': (job.result or {}).get('progress'),
                 **{field: result[field] for field in (
-                    'revision', 'activated', 'quality_ok', 'forced', 'can_force', 'quality_summary')
+                    'revision', 'activated', 'quality_ok', 'forced', 'can_force', 'quality_summary', 'out')
                    if field in result},
                 'error': job.error}
 

@@ -22,10 +22,16 @@ def pair_frame_indices(first: np.ndarray, second: np.ndarray,
     tree = [0] * (len(second) + 1)
     paths: list[tuple[int, int, int]] = [(-1, -1, 0)]
     scores = [(0, 0)]
-    for i, time in enumerate(first):
-        stamp = int(time)
-        lo = int(np.searchsorted(second, stamp - max_gap_ns))
-        hi = int(np.searchsorted(second, stamp + max_gap_ns, side='right'))
+    limits = np.iinfo(np.int64)
+    bounds = first
+    if first.size and (int(first.min()) - max_gap_ns < limits.min or
+                       int(first.max()) + max_gap_ns > limits.max):
+        bounds = first.astype(object)
+    lows = second.searchsorted(bounds - max_gap_ns).tolist()
+    highs = second.searchsorted(bounds + max_gap_ns, side='right').tolist()
+    times = second.tolist()
+    tree_size = len(tree)
+    for i, (stamp, lo, hi) in enumerate(zip(first.tolist(), lows, highs)):
         pending = []
         for j in range(lo, hi):
             previous = 0
@@ -36,11 +42,11 @@ def pair_frame_indices(first: np.ndarray, second: np.ndarray,
                     previous = item
                 pos -= pos & -pos
             count, negative_error = scores[previous]
-            scores.append((count + 1, negative_error - abs(stamp - int(second[j]))))
+            scores.append((count + 1, negative_error - abs(stamp - times[j])))
             paths.append((i, j, previous))
             pending.append((j + 1, len(paths) - 1))
         for pos, item in pending:
-            while pos < len(tree):
+            while pos < tree_size:
                 if scores[item] > scores[tree[pos]]:
                     tree[pos] = item
                 pos += pos & -pos
@@ -56,4 +62,8 @@ def pair_frame_indices(first: np.ndarray, second: np.ndarray,
 
 
 def pair_midpoints(first: np.ndarray, second: np.ndarray) -> np.ndarray:
-    return np.asarray([(int(a) + int(b)) // 2 for a, b in zip(first, second)], dtype=np.int64)
+    # Split shared and differing bits so neither the sum nor the difference
+    # overflows when the two timestamps span opposite int64 extremes.
+    n = min(len(first), len(second))
+    first, second = (np.asarray(a[:n], dtype=np.int64) for a in (first, second))
+    return (first & second) + ((first ^ second) >> 1)

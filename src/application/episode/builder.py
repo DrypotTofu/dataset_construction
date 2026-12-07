@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from domain.alignment.columns import stream_column_key
-from domain.constants import ARMS, ACTION_DIM
+from domain.constants import ARMS
 from domain.annotations import AnnotationDocument, SegmentAnnotation
 from domain.episode import EpisodeSpec
 from domain.robot_signals import robot_signal_errors
@@ -31,9 +31,9 @@ from domain.state_action import (
     ACTION_NAMES,
     STATE_NAMES,
     StateActionError,
-    active_mask,
-    row_action,
-    row_state,
+    batch_active_masks,
+    batch_row_actions,
+    batch_row_states,
 )
 
 
@@ -76,6 +76,7 @@ def _flags(row: dict[str, Any]) -> tuple[str, ...]:
 
 
 _key = stream_column_key
+_ARM_PREFIXES = tuple(f'arm{arm}_' for arm in ARMS)
 
 
 def _segment_metadata(segment: SegmentAnnotation, interval: TimeRange) -> dict[str, Any]:
@@ -100,6 +101,10 @@ class EpisodeBuilder:
         self.config_hash = config_hash
         self.code_version = code_version
         self.camera_streams = list(spec.camera_streams if camera_streams is None else camera_streams)
+        self.frame_columns = {
+            stream: tuple(f'{_key(stream)}.{field}' for field in (
+                'filename', 'source_sample_id', 'source_timestamp_ns', 'aligned_timestamp_ns', 'timestamp_kind'))
+            for stream in self.camera_streams}
         self.required_robot_signals = tuple(required_robot_signals)
         self.robot_timestamp_column = f'{_key(robot_stream_id)}.source_timestamp_ns'
 
@@ -145,6 +150,7 @@ class EpisodeBuilder:
             parts = self.retained_ranges(interval, document)
             if not parts:
                 result.skipped.append({'interval': interval.to_dict(),
+                                       'subtask_id': segment.subtask_id if segment else None,
                                        'reason': 'outside retained session ranges'})
             retained.extend((part, segment) for part in parts)
 
@@ -158,6 +164,7 @@ class EpisodeBuilder:
             if not selected:
                 result.skipped.append({
                     'interval': interval.to_dict(),
+                    'subtask_id': segment.subtask_id if segment else None,
                     'reason': 'no alignment rows in interval'})
                 continue
             blocks = (self._valid_blocks(selected, step)
@@ -186,6 +193,7 @@ class EpisodeBuilder:
                 result.episodes.append(episode)
             if not blocks:
                 result.skipped.append({'interval': interval.to_dict(),
+                                       'subtask_id': segment.subtask_id if segment else None,
                                        'reason': 'no valid rows in interval'})
 
         if not result.episodes and not allow_empty:
@@ -200,7 +208,7 @@ class EpisodeBuilder:
         block = []
         for row in rows:
             if not _is_valid(row) or any(robot_signal_errors(
-                    row, prefix=f'arm{arm}_', additional=self.required_robot_signals) for arm in ARMS):
+                    row, prefix=prefix, additional=self.required_robot_signals) for prefix in _ARM_PREFIXES):
                 if block:
                     blocks.append(block)
                     block = []
@@ -242,8 +250,8 @@ class EpisodeBuilder:
         row_issues = []
         robot_issues = []
         for row in rows:
-            fields = [field for arm in ARMS for field in robot_signal_errors(
-                row, prefix=f'arm{arm}_', additional=self.required_robot_signals)]
+            fields = [field for prefix in _ARM_PREFIXES for field in robot_signal_errors(
+                row, prefix=prefix, additional=self.required_robot_signals)]
             robot_issues.append(fields)
             issues = list(_flags(row))
             if not _is_valid(row) and not issues:
@@ -270,38 +278,38 @@ class EpisodeBuilder:
                 for a, b in zip(rows, rows[1:])):
             raise EpisodeBuildError('alignment rows are not a contiguous output grid')
 
+        bad_robot = list(map(bool, robot_issues))
+        try:
+            states = batch_row_states(rows[:-chunk_steps], bad_robot[:-chunk_steps])
+            actions = batch_row_actions(rows, bad_robot)
+        except StateActionError as exc:
+            raise EpisodeBuildError(str(exc)) from exc
+        masks = batch_active_masks(actions, chunk_steps).tolist()
+        action_rows = list(map(tuple, actions.tolist()))
         samples: list[SampleIR] = []
         dropped_windows = 0
         for i in range(len(rows) - chunk_steps):
-            local = rows[i:i + chunk_steps + 1]
+            row = rows[i]
             issues = tuple(dict.fromkeys(
                 issue for row in row_issues[i:i + chunk_steps + 1] for issue in row))
             if issues and policy == 'quarantine':
                 dropped_windows += 1
                 continue
-            bad_robot = robot_issues[i:i + chunk_steps + 1]
-            try:
-                chunk = tuple((float('nan'),) * ACTION_DIM
-                              if bad_robot[j] or bad_robot[j + 1]
-                              else row_action(local[j], local[j + 1])
-                              for j in range(chunk_steps))
-                state = ((float('nan'),) * len(STATE_NAMES)
-                         if bad_robot[0] else row_state(local[0]))
-            except StateActionError as exc:
-                raise EpisodeBuildError(f'row {i}: {exc}') from exc
-            mask = active_mask(chunk)
-            robot_timestamp = local[0].get(self.robot_timestamp_column)
+            chunk = tuple(action_rows[i:i + chunk_steps])
+            state = tuple(states[i].tolist())
+            mask = tuple(masks[i])
+            robot_timestamp = row.get(self.robot_timestamp_column)
             samples.append(SampleIR(
                 index=len(samples),
-                timeline_timestamp_ns=int(local[0]['timeline_timestamp_ns']),
+                timeline_timestamp_ns=int(row['timeline_timestamp_ns']),
                 state=state,
                 action=chunk[0],
                 chunk=chunk,
                 active_mask=mask,
                 valid=not issues,
-                quality_flags=issues or _flags(local[0]),
-                frames=self._frames(local[0]),
-                instrument_type=_instrument_type(local[0]),
+                quality_flags=issues or _flags(row),
+                frames=self._frames(row),
+                instrument_type=_instrument_type(row),
                 robot_source_timestamp_ns=int(robot_timestamp) if robot_timestamp not in (None, '') else None,
             ))
 
@@ -399,21 +407,20 @@ class EpisodeBuilder:
 
     def _frames(self, row: dict[str, Any]) -> dict[str, FrameRef]:
         frames: dict[str, FrameRef] = {}
-        for stream_id in self.camera_streams:
-            key = _key(stream_id)
-            filename = row.get(f'{key}.filename')
-            sample_id = row.get(f'{key}.source_sample_id')
+        for stream_id, (name, sample, source, aligned, kind) in self.frame_columns.items():
+            filename = row.get(name)
+            sample_id = row.get(sample)
             if not filename or sample_id in (None, ''):
                 continue
-            source_ts = row.get(f'{key}.source_timestamp_ns')
+            source_ts = row.get(source)
             frames[stream_id] = FrameRef(
                 stream_id=stream_id,
                 source_sample_id=str(sample_id),
                 filename=str(filename),
                 source_timestamp_ns=parse_ns(source_ts or 0),
-                reference_timestamp_ns=parse_ns(row.get(f'{key}.aligned_timestamp_ns')
+                reference_timestamp_ns=parse_ns(row.get(aligned)
                                                or row['timeline_timestamp_ns']),
-                timestamp_kind=str(row.get(f'{key}.timestamp_kind') or ''),
+                timestamp_kind=str(row.get(kind) or ''),
             )
         return frames
 

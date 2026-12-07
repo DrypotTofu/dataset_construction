@@ -3,9 +3,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from domain.paths import path_component
+from infrastructure.config.exporters import resolve_export_schemes
+from infrastructure.config.web_settings import WebSettings
+from infrastructure.persistence.batch_export import batch_name, run_batch_export, scan_batch_candidates
+from infrastructure.process.job_execution import run_operation
+from infrastructure.version import detect_code_version
 from application.episode.builder import EpisodeBuildError
-from infrastructure.persistence.atomic_io import atomic_write_json
-from application.jobs.execution import report_job_progress
+from infrastructure.persistence.export_report import write_export_report
+from application.jobs.execution import report_job_progress, report_job_result
 from infrastructure.persistence.input_snapshot import input_snapshot
 from application.export.workbench import WorkbenchConflict
 from infrastructure.persistence.workbench import create_dataset_workbench
@@ -28,12 +34,22 @@ def _acceptance_records(episodes) -> list[dict]:
 def cmd_generate(args) -> int:
     from application.episode.builder import BuildResult
 
+    if getattr(args, 'scheme', None):
+        session = _session(args)
+        out = Path(args.out) if args.out else Path(WebSettings.load().effective_export_root()) / session.name / batch_name()
+        report = run_batch_export([session], resolve_export_schemes(args.scheme), out, report_job_progress,
+                                  selection=(args.source_key, args.episode), profile=_profile(args))
+        report_job_result({'out': report['summary']['out']})
+        print(json.dumps(report['summary'], ensure_ascii=False))
+        return 0
+
     snapshot = input_snapshot(_session(args))
     workbench = create_dataset_workbench(_session(args), _profile(args))
     report_job_progress('核对来源与验收', 10)
     print('Checking source versions and Episode acceptance')
     episodes = workbench.selected(args.source_key, args.episode, verify=True)
     acceptances = _acceptance_records(episodes)
+    frame_digests = [episode.metadata['episode_acceptance']['frame_sha256'] for episode in episodes]
     adjuster, spec, doc = workbench.adjuster, workbench.spec, workbench.document
     exporter = workbench.exporter(episodes)
     plan = exporter.plan(episodes)
@@ -42,12 +58,14 @@ def cmd_generate(args) -> int:
 
     def check_publication():
         fresh = create_dataset_workbench(workbench.session, _profile(args))
-        if _acceptance_records(fresh.selected(args.source_key, args.episode, verify=True)) != acceptances:
+        checked = fresh.selected(args.source_key, args.episode, verify=True)
+        if (_acceptance_records(checked) != acceptances or
+                [ep.metadata['episode_acceptance']['frame_sha256'] for ep in checked] != frame_digests):
             raise WorkbenchConflict('Episode acceptance changed during dataset generation')
 
     with _artifact_output(args, adjuster, doc, snapshot, 'dataset_export',
                           check_publication=check_publication,
-                          parameters={'episode_acceptance': acceptances}) as (out, stage):
+                          parameters={'episode_acceptance': acceptances, 'frame_digests': frame_digests}) as (out, stage):
         if stage is None:
             print(json.dumps({'out': str(out), 'reused': True}))
             return 0
@@ -91,11 +109,38 @@ def cmd_generate(args) -> int:
             report['roundtrip'] = roundtrip
         if report.get('file'):
             report['file'] = str(out / format_name / Path(report['file']).name)
-        atomic_write_json(stage / 'export_report.json', report)
+        write_export_report(stage / 'export_report.json', report)
         report_job_progress('提交导出版本', 95)
     report_job_progress('生成完成', 100)
     print(json.dumps(report, ensure_ascii=False))
     return 0
+
+
+def cmd_batch_export(args) -> int:
+    settings = WebSettings.load()
+    root = Path(args.root or settings.sessions_root).resolve()
+    names = args.session or [item['name'] for item in scan_batch_candidates(root) if item['eligible']]
+    sessions = []
+    for name in names:
+        directory = Path(name) if Path(name).is_absolute() else root / path_component(name)
+        if not directory.is_dir():
+            raise ValueError(f'会话不存在: {directory}')
+        sessions.append(directory.resolve())
+    if not sessions:
+        raise ValueError('没有已验收的会话')
+    schemes = resolve_export_schemes(args.scheme or ['lerobot_task'])
+    out = Path(args.out or settings.export_root or root / '_exports')
+    if args.batch_name is not None or not args.out:
+        out /= path_component(args.batch_name if args.batch_name is not None else batch_name())
+
+    def execute():
+        report = run_batch_export(sessions, schemes, out, report_job_progress)
+        report_job_result({'out': report['summary']['out']})
+        print(json.dumps(report['summary'], ensure_ascii=False))
+        return 0
+
+    return run_operation(sessions[0], 'dataset-batch-export', dict(sessions=list(map(str, sessions)), out=str(out)),
+                         key=None, config_hash='', code_version=detect_code_version(), operation=execute)
 
 
 def cmd_quality(args) -> int:

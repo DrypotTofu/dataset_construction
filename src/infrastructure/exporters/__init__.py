@@ -10,12 +10,12 @@ from application.export.profiles import ExportProfile
 
 
 def create_exporter(profile: ExportProfile, *,
-                    frame_roots=None) -> DatasetExporter:
+                    frame_roots=None, session_frame_roots=None) -> DatasetExporter:
     """Factory used by CLI/web; raises for unknown formats."""
     if profile.format == 'lerobot':
-        return LeRobotV3Exporter(profile, frame_roots=frame_roots)
+        return LeRobotV3Exporter(profile, frame_roots=frame_roots, session_frame_roots=session_frame_roots)
     if profile.format == 'open_h':
-        return OpenHExporter(profile, frame_roots=frame_roots)
+        return OpenHExporter(profile, frame_roots=frame_roots, session_frame_roots=session_frame_roots)
     raise ValueError(f'unknown dataset format {profile.format!r}')
 
 

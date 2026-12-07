@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -10,11 +11,11 @@ import numpy as np
 from domain.alignment.columns import stream_column_key
 from domain.alignment.camera_pairs import pair_frame_indices, pair_midpoints
 from domain.alignment.matching import (
-    ClockFit, fit_linear_clock, identity_fit, nearest_index,
+    ClockFit, fit_linear_clock, identity_fit, nearest_index, nearest_indices_batch,
 )
 from domain.constants import ARMS, CAMERA_MATCH_GAP_NS
 from domain.quality import Flags
-from domain.robot_signals import ORIENTATION_COLUMNS, robot_signal_errors
+from domain.robot_signals import ORIENTATION_COLUMNS, REQUIRED_SIGNALS
 from domain.session import SessionManifest
 from domain.timeline import MIN_TIMESTAMP_NS, MAX_TIMESTAMP_NS
 
@@ -43,6 +44,14 @@ class CameraTrack:
     exposure_start_device_ns: np.ndarray | None = None
     soft_trigger: bool = False
     omitted_frames: int = 0
+
+    @cached_property
+    def frame_positions(self):
+        return {int(self.frame_indices[i]): i for i in reversed(range(self.frame_count))}
+
+    @cached_property
+    def filename_positions(self):
+        return {self.filenames[i]: i for i in reversed(range(self.frame_count))}
 
     @property
     def frame_count(self) -> int:
@@ -140,7 +149,7 @@ def camera_groups(manifest: SessionManifest) -> tuple[tuple[str, str], tuple[str
 
 
 def plc_timestamps(host: np.ndarray, clock_fit: ClockFit) -> np.ndarray:
-    return np.asarray([clock_fit.predict_ns(int(t)) for t in host], dtype=np.int64)
+    return clock_fit.predict_ns_array(host)
 
 
 def endoscope_pairs(first: CameraTrack, second: CameraTrack,
@@ -150,28 +159,44 @@ def endoscope_pairs(first: CameraTrack, second: CameraTrack,
     return i, j, plc_timestamps(pair_midpoints(a[i], b[j]), clock_fit)
 
 
-def align_tracks(
-    manifest: SessionManifest,
-    tracks: dict[int, ArmTrack],
-    camera_tracks: dict[str, CameraTrack],
-    clock_fit: ClockFit,
-    *,
-    offsets_ns: dict[str, int] | None = None,
-    max_match_gap_ns: int | None = None,
-    include_joints: bool = False,
-    required_robot_signals: Iterable[str] = (),
-    row_window: tuple[int, int] | None = None,
-    progress_cb: Callable[[str, int, int], None] | None = None,
-) -> AlignmentResult:
-    """Build one PLC row per wrist pair and attach unique endoscope pairs."""
+def _camera_fields(row, track, key, j, automatic, offset, pair_time, err_ms, *, wrist=False):
+    host_ns = int(track.source_timestamps_ns[j])
+    source_ns = int(track.device_timestamps_ns[j]) if wrist else host_ns
+    auto_ns = int(automatic[j])
+    final_ns = auto_ns + offset
+    row[f'{key}.source_sample_id'] = track.sample_id(j)
+    row[f'{key}.filename'] = track.filenames[j]
+    row[f'{key}.source_timestamp_ns'] = source_ns
+    row[f'{key}.timestamp_kind'] = track.timestamp_kind
+    row[f'{key}.host_timestamp_ns'] = host_ns
+    row[f'{key}.auto_timestamp_ns'] = auto_ns
+    row[f'{key}.manual_offset_ns'] = offset
+    row[f'{key}.aligned_timestamp_ns'] = final_ns
+    row[f'{key}.pair_reference_timestamp_ns'] = pair_time
+    row[f'{key}.match_error_ms'] = err_ms
+    row[f'{key}.camera_match_error_ms'] = err_ms
+    row[f'{key}.in_range'] = True
+    row[f'{key}.gap_ok'] = True
+    row[f'{key}.interpolation'] = 'locked_pair'
+
+
+@dataclass
+class PreparedAlignment:
+    automatic: dict[str, np.ndarray]
+    wrist_pairing_basis: str
+    wrist_pair_count: int
+    reference_grid: np.ndarray
+    eye_left: np.ndarray
+    eye_right: np.ndarray
+    eye_reference: np.ndarray
+    base_rows: list[tuple[dict, list[str], list[str]]]
+
+
+def prepare_alignment(manifest, tracks, camera_tracks, clock_fit, max_match_gap_ns,
+                      required_robot_signals, include_joints):
+    """Prepare offset-independent camera pairings and sampled robot columns."""
     eyes, wrists = camera_groups(manifest)
     camera_ids = (*eyes, *wrists)
-    anchor_id = wrists[0]
-    offsets = {key: int(value) for key, value in (offsets_ns or {}).items()}
-    shift = offsets.get(eyes[0], 0)
-    if (offsets.get(eyes[1], 0) != shift
-            or any(value for sid, value in offsets.items() if sid not in eyes)):
-        raise AlignmentError('only a shared endoscope offset may be applied')
     for sid in camera_ids:
         if sid not in camera_tracks or not camera_tracks[sid].frame_count:
             raise AlignmentError(f'camera track is missing or empty: {sid}')
@@ -192,11 +217,9 @@ def align_tracks(
     if all(camera_tracks[sid].soft_trigger for sid in wrists):
         wrist_pairing_basis = 'exposure_start'
         wrist1, wrist3 = pair_frame_indices(*(camera_tracks[sid].exposure_start_host_ns for sid in wrists))
-        reference_grid = np.asarray([
-            sum(int(t) for t in (starts[wrists[0]][i], starts[wrists[1]][j],
-                                 automatic[wrists[0]][i], automatic[wrists[1]][j])) // 4
-            for i, j in zip(wrist1, wrist3)
-        ], dtype=np.int64)
+        endpoints = (starts[wrists[0]][wrist1], starts[wrists[1]][wrist3],
+                     automatic[wrists[0]][wrist1], automatic[wrists[1]][wrist3])
+        reference_grid = sum(v // 4 for v in endpoints) + sum(v % 4 for v in endpoints) // 4
     else:
         wrist_pairing_basis = 'exposure_midpoint'
         # With varying exposure lengths, midpoint order can differ from start order.
@@ -218,6 +241,127 @@ def align_tracks(
     if not overlap.any():
         raise AlignmentError('wrist frame pairs do not overlap the robot recording')
     reference_grid, wrist1, wrist3 = reference_grid[overlap], wrist1[overlap], wrist3[overlap]
+    robots = _robot_rows(manifest, tracks, reference_grid, max_match_gap_ns,
+                         tuple(required_robot_signals), include_joints)
+    anchor_id = wrists[0]
+    for sid, positions in zip(wrists, (wrist1, wrist3)):
+        track = camera_tracks[sid]
+        key = _stream_key(sid)
+        for (row, _, _), j, t in zip(robots, positions.tolist(), reference_grid.tolist()):
+            _camera_fields(row, track, key, j, automatic[sid], 0, t, 0.0, wrist=True)
+            row[f'{key}.exposure_start_device_timestamp_ns'] = int(track.exposure_start_device_ns[j])
+            row[f'{key}.exposure_start_timestamp_ns'] = int(starts[sid][j])
+            row[f'{key}.exposure_end_timestamp_ns'] = int(automatic[sid][j])
+            row[f'{key}.exposure_midpoint_timestamp_ns'] = int(midpoints[sid][j])
+            if sid == anchor_id:
+                row.update(anchor_sample_id=track.sample_id(j),
+                           anchor_frame_idx=int(track.frame_indices[j]),
+                           anchor_filename=track.filenames[j],
+                           anchor_source_timestamp_ns=int(track.device_timestamps_ns[j]),
+                           anchor_auto_timestamp_ns=t,
+                           anchor_aligned_timestamp_ns=t,
+                           anchor_timestamp_ns_pc=int(track.source_timestamps_ns[j]),
+                           anchor_timestamp_ns_auto=t,
+                           anchor_timestamp_ns_plc=t,
+                           anchor_manual_offset_ns=0)
+    return PreparedAlignment(automatic, wrist_pairing_basis, wrist_pair_count, reference_grid,
+                             eye_left, eye_right, eye_reference, robots)
+
+
+def _robot_rows(manifest, tracks, grid, max_gap, required, include_joints):
+    rows = [{} for _ in grid]
+    errors = [[] for _ in grid]
+    flags = [[] for _ in grid]
+    ref = max(tracks.values(), key=lambda track: track.frame_count)
+    robot = manifest.robot_stream
+    for arm in sorted(set(ARMS) | tracks.keys()):
+        prefix = f'arm{arm}_'
+        track = tracks.get(arm)
+        if track is None:
+            for row, invalid in zip(rows, errors):
+                row.update({prefix + 'source_timestamp_ns': None, prefix + 'source_sample_index': None})
+                invalid.append(prefix + 'missing')
+            continue
+        indices, outside, gap = nearest_indices_batch(track.timestamps_ns, grid, max_gap)
+        matched = ~(outside | gap)
+        columns = {**track.continuous, **track.discrete, **track.joints}
+        if track.quaternion is not None:
+            columns.update(zip(ORIENTATION_COLUMNS, track.quaternion.T))
+        sampled = {name: values[indices] for name, values in columns.items()}
+        for name in dict.fromkeys((*REQUIRED_SIGNALS, *required)):
+            bad = matched if name not in sampled else matched & ~np.isfinite(sampled[name])
+            for i in np.flatnonzero(bad):
+                errors[i].append(prefix + name)
+        if track.quaternion is not None:
+            q = track.quaternion[indices]
+            norm = np.hypot.reduce(q, axis=1)
+            for i in np.flatnonzero(matched & np.isfinite(q).all(axis=1) &
+                                    ((norm == 0) | ~np.isfinite(norm))):
+                errors[i].extend(prefix + name for name in ORIENTATION_COLUMNS)
+        for name, values in sampled.items():
+            if not include_joints and name.startswith('joint_') and name not in required:
+                continue
+            key = prefix + name
+            for row, ok, value in zip(rows, matched, values.tolist()):
+                if ok:
+                    row[key] = value
+        for i, index in enumerate(indices.tolist()):
+            row = rows[i]
+            stamp = int(track.timestamps_ns[index]) if matched[i] else None
+            row[prefix + 'source_timestamp_ns'] = stamp
+            row[prefix + 'source_sample_index'] = index if matched[i] else None
+            if not matched[i]:
+                flag = Flags.OUTSIDE_ROBOT_COVERAGE if outside[i] else Flags.MATCH_GAP_EXCEEDED
+                if flag not in flags[i]:
+                    flags[i].append(flag)
+            if track is ref and robot:
+                key = _stream_key(robot.stream_id)
+                row[key + '.source_sample_id'] = f'arm{arm}:{index:09d}' if matched[i] else ''
+                for field in ('source_timestamp_ns', 'auto_timestamp_ns', 'aligned_timestamp_ns'):
+                    row[key + '.' + field] = stamp
+                row[key + '.manual_offset_ns'] = 0
+                row[key + '.match_error_ms'] = abs(stamp - int(grid[i])) / 1e6 if matched[i] else None
+                row[key + '.interpolation'] = 'nearest'
+    for row, reasons, invalid in zip(rows, flags, errors):
+        if invalid:
+            reasons.append(Flags.INVALID_STATE)
+        row['pose_valid'] = not reasons
+        row['invalid_robot_fields'] = ';'.join(invalid)
+        if robot:
+            robot_key = _stream_key(robot.stream_id)
+            row[robot_key + '.in_range'] = row[robot_key + '.gap_ok'] = not reasons
+    return list(zip(rows, flags, errors))
+
+
+def align_tracks(
+    manifest: SessionManifest,
+    tracks: dict[int, ArmTrack],
+    camera_tracks: dict[str, CameraTrack],
+    clock_fit: ClockFit,
+    *,
+    prepared: PreparedAlignment | None = None,
+    offsets_ns: dict[str, int] | None = None,
+    max_match_gap_ns: int | None = None,
+    include_joints: bool = False,
+    required_robot_signals: Iterable[str] = (),
+    row_window: tuple[int, int] | None = None,
+    progress_cb: Callable[[str, int, int], None] | None = None,
+) -> AlignmentResult:
+    """Build one PLC row per wrist pair and attach unique endoscope pairs."""
+    eyes, wrists = camera_groups(manifest)
+    camera_ids = (*eyes, *wrists)
+    anchor_id = wrists[0]
+    offsets = {key: int(value) for key, value in (offsets_ns or {}).items()}
+    shift = offsets.get(eyes[0], 0)
+    if (offsets.get(eyes[1], 0) != shift
+            or any(value for sid, value in offsets.items() if sid not in eyes)):
+        raise AlignmentError('only a shared endoscope offset may be applied')
+    if prepared is None:
+        prepared = prepare_alignment(manifest, tracks, camera_tracks, clock_fit, max_match_gap_ns,
+                                     required_robot_signals, include_joints)
+    automatic = prepared.automatic
+    reference_grid = prepared.reference_grid
+    eye_reference = prepared.eye_reference
     if (not MIN_TIMESTAMP_NS <= shift <= MAX_TIMESTAMP_NS or any(
             int(automatic[sid][0]) + shift < MIN_TIMESTAMP_NS
             or int(automatic[sid][-1]) + shift > MAX_TIMESTAMP_NS for sid in eyes)):
@@ -244,11 +388,9 @@ def align_tracks(
     pose_valid_rows = 0
     valid_rows = 0
     invalid_robot_fields: dict[str, int] = {}
-    required_robot_signals = tuple(required_robot_signals)
-    ref_track = max(tracks.values(), key=lambda track: track.frame_count, default=None)
-    robot_spec = manifest.robot_stream
-
     camera_spreads: list[float] = []
+    for sid in wrists:
+        camera_errors[sid] = camera_to_anchor_errors[sid] = [0.0] * (end - start)
     for i in range(start, end):
         t = int(reference_grid[i])
         row: dict[str, Any] = {
@@ -259,20 +401,18 @@ def align_tracks(
 
         flags: list[str] = []
         all_streams_ok = True
-        wrist_indices = (int(wrist1[i]), int(wrist3[i]))
-        selected_indices = dict(zip(wrists, wrist_indices))
+        selected_indices = {}
         eye_pair = eye_for_wrist.get(i)
         if eye_pair is not None:
-            selected_indices.update(zip(eyes, (int(eye_left[eye_pair]), int(eye_right[eye_pair]))))
+            selected_indices.update(zip(eyes, (int(prepared.eye_left[eye_pair]), int(prepared.eye_right[eye_pair]))))
         eye_time = int(eye_aligned[eye_pair]) if eye_pair is not None else None
         row['wrist_reference_timestamp_ns'] = t
         row['endoscope_reference_timestamp_ns'] = eye_time
         row['endoscope_auto_reference_timestamp_ns'] = (
             int(eye_reference[eye_pair]) if eye_pair is not None else None)
-        for sid in camera_ids:
+        for sid in eyes:
             track = camera_tracks[sid]
             key = keys[sid]
-            is_wrist = sid in wrists
             j = selected_indices.get(sid)
             if j is None:
                 row[f'{key}.in_range'] = False
@@ -283,43 +423,9 @@ def align_tracks(
                 if Flags.UNPAIRED_CAMERA_FRAME not in flags:
                     flags.append(Flags.UNPAIRED_CAMERA_FRAME)
                 continue
-            pair_time = t if is_wrist else eye_time
+            pair_time = eye_time
             err_ms = abs(pair_time - t) / 1e6
-            host_ns = int(track.source_timestamps_ns[j])
-            source_ns = int(track.device_timestamps_ns[j]) if is_wrist else host_ns
-            auto_ns = int(automatic[sid][j])
-            offset = 0 if is_wrist else shift
-            final_ns = auto_ns + offset
-            row[f'{key}.source_sample_id'] = track.sample_id(j)
-            row[f'{key}.filename'] = track.filenames[j]
-            row[f'{key}.source_timestamp_ns'] = source_ns
-            row[f'{key}.timestamp_kind'] = track.timestamp_kind
-            row[f'{key}.host_timestamp_ns'] = host_ns
-            row[f'{key}.auto_timestamp_ns'] = auto_ns
-            row[f'{key}.manual_offset_ns'] = offset
-            row[f'{key}.aligned_timestamp_ns'] = final_ns
-            row[f'{key}.pair_reference_timestamp_ns'] = pair_time
-            row[f'{key}.match_error_ms'] = err_ms
-            row[f'{key}.camera_match_error_ms'] = err_ms
-            row[f'{key}.in_range'] = True
-            row[f'{key}.gap_ok'] = True
-            row[f'{key}.interpolation'] = 'locked_pair'
-            if is_wrist:
-                row[f'{key}.exposure_start_device_timestamp_ns'] = int(track.exposure_start_device_ns[j])
-                row[f'{key}.exposure_start_timestamp_ns'] = int(starts[sid][j])
-                row[f'{key}.exposure_end_timestamp_ns'] = auto_ns
-                row[f'{key}.exposure_midpoint_timestamp_ns'] = int(midpoints[sid][j])
-            if sid == anchor_id:
-                row.update(anchor_sample_id=track.sample_id(j),
-                           anchor_frame_idx=int(track.frame_indices[j]),
-                           anchor_filename=track.filenames[j],
-                           anchor_source_timestamp_ns=source_ns,
-                           anchor_auto_timestamp_ns=t,
-                           anchor_aligned_timestamp_ns=t,
-                           anchor_timestamp_ns_pc=host_ns,
-                           anchor_timestamp_ns_auto=t,
-                           anchor_timestamp_ns_plc=t,
-                           anchor_manual_offset_ns=0)
+            _camera_fields(row, track, key, j, automatic[sid], shift, pair_time, err_ms)
             camera_errors[sid].append(err_ms)
             camera_to_anchor_errors[sid].append(err_ms)
         spread_ns = abs(eye_time - t) if eye_time is not None else None
@@ -328,62 +434,12 @@ def align_tracks(
         if spread_ns is not None:
             camera_spreads.append(spread_ns / 1e6)
 
-        robot_values: dict[str, Any] = {}
-        invalid_fields = []
-        pose_valid = True
-        robot_sample_id = ''
-        robot_source_ts = None
-        for arm_id in sorted(set(ARMS) | tracks.keys()):
-            prefix = f'arm{arm_id}_'
-            row[prefix + 'source_timestamp_ns'] = None
-            row[prefix + 'source_sample_index'] = None
-            track = tracks.get(arm_id)
-            if track is None:
-                invalid_fields.append(prefix + 'missing')
-                continue
-            index, match_flag = track.nearest_sample(t, max_gap_ns=max_match_gap_ns)
-            if index is None:
-                if match_flag and match_flag not in flags:
-                    flags.append(match_flag)
-                pose_valid = False
-                continue
-            source_ts = int(track.timestamps_ns[index])
-            row[prefix + 'source_timestamp_ns'] = source_ts
-            row[prefix + 'source_sample_index'] = index
-            if track is ref_track:
-                robot_sample_id = f'arm{arm_id}:{index:09d}'
-                robot_source_ts = source_ts
-            values = track.sample_values(index)
-            invalid_fields.extend(prefix + name for name in
-                                  robot_signal_errors(values, additional=required_robot_signals))
-            for name, value in values.items():
-                if name.startswith('joint_') and not include_joints and name not in required_robot_signals:
-                    continue
-                robot_values[prefix + name] = value
-        if invalid_fields:
-            pose_valid = False
-            flags.append(Flags.INVALID_STATE)
-            for name in invalid_fields:
-                invalid_robot_fields[name] = invalid_robot_fields.get(name, 0) + 1
-        if not tracks:
-            pose_valid = False
-            if Flags.MISSING_STREAM not in flags:
-                flags.append(Flags.MISSING_STREAM)
-        row.update(robot_values)
-        if robot_spec is not None:
-            robot_key = keys[robot_spec.stream_id]
-            row[f'{robot_key}.source_sample_id'] = robot_sample_id
-            row[f'{robot_key}.source_timestamp_ns'] = robot_source_ts
-            row[f'{robot_key}.auto_timestamp_ns'] = robot_source_ts
-            row[f'{robot_key}.manual_offset_ns'] = 0
-            row[f'{robot_key}.aligned_timestamp_ns'] = robot_source_ts
-            row[f'{robot_key}.match_error_ms'] = (
-                None if robot_source_ts is None else abs(robot_source_ts - t) / 1e6)
-            row[f'{robot_key}.in_range'] = pose_valid
-            row[f'{robot_key}.gap_ok'] = pose_valid
-            row[f'{robot_key}.interpolation'] = 'nearest'
-        row['pose_valid'] = bool(pose_valid)
-        row['invalid_robot_fields'] = ';'.join(invalid_fields)
+        robot_row, robot_flags, invalid_fields = prepared.base_rows[i]
+        row.update(robot_row)
+        flags.extend(robot_flags)
+        pose_valid = row['pose_valid']
+        for name in invalid_fields:
+            invalid_robot_fields[name] = invalid_robot_fields.get(name, 0) + 1
         row['all_cameras_valid'] = bool(all_streams_ok)
         if pose_valid:
             pose_valid_rows += 1
@@ -402,10 +458,11 @@ def align_tracks(
         'anchor_stream_id': anchor_id,
         'anchor_rows': n,
         'anchor_sampling': 'wrist_exposure_mean',
-        'wrist_pairing_basis': wrist_pairing_basis,
+        'wrist_pairing_basis': prepared.wrist_pairing_basis,
         'matching_strategy': matching_strategy,
         'robot_matching': 'nearest',
-        'locked_frame_pairs': {'|'.join(eyes): len(eye_left), '|'.join(wrists): wrist_pair_count},
+        'locked_frame_pairs': {'|'.join(eyes): len(prepared.eye_left),
+                               '|'.join(wrists): prepared.wrist_pair_count},
         'omitted_camera_frames': {sid: camera_tracks[sid].omitted_frames for sid in camera_ids},
         'unpaired_camera_rows': unpaired,
         'camera_spread_ms': {

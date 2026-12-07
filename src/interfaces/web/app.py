@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 
@@ -31,8 +33,12 @@ from infrastructure.config.acquisition import (
 )
 from infrastructure.acquisition.live_preview import latest_preview_path
 from domain.fingerprints import sha256_json
+from domain.paths import path_component
+from infrastructure.config.exporters import list_export_schemes, resolve_export_schemes
+from infrastructure.persistence.batch_export import batch_name, scan_batch_candidates
 from infrastructure.persistence.atomic_io import atomic_write_json
 from infrastructure.runtime_paths import config_path, data_dir, log_dir, repository_root, workspace_root
+from infrastructure.version import detect_code_version
 from application.review.session_metadata import metadata_problems, new_session_metadata
 from infrastructure.persistence import fs_browse
 from application.acquisition.control import AcquisitionNotReady
@@ -51,7 +57,7 @@ from infrastructure.video.frames import (
     scan_cache,
 )
 from infrastructure.persistence.jobs import read_log_tail
-from application.jobs.execution import CLEANING_REL
+from infrastructure.persistence.workbench_state import WorkbenchState
 from infrastructure.process.pipeline import _pipeline
 from infrastructure.persistence.session_index import (
     NoAlignment,
@@ -142,12 +148,24 @@ class BatchIn(BaseModel):
 
 class RootIn(BaseModel):
     path: str
+    sync_export: bool = False
     sync_acquisition: bool = False
 
 
 class AcqDirIn(BaseModel):
     base_dir: str
     sync_configs: bool = True
+
+
+class ExportRootIn(BaseModel):
+    path: str
+
+
+class BatchExportIn(BaseModel):
+    sessions: list[str] = Field(min_length=1)
+    schemes: list[str] = Field(min_length=1)
+    out_root: str | None = None
+    batch_name: str | None = None
 
 
 class PreflightIn(BaseModel):
@@ -185,8 +203,11 @@ def _resolve_config(path: str) -> Path:
 
 def create_app(index: SessionIndex | None = None,
                settings: WebSettings | None = None) -> FastAPI:
-    settings = settings or WebSettings.load()
+    server_code_version = detect_code_version()
+    server_pid = os.getpid()
+    settings = settings or (index.settings if index else None) or WebSettings.load()
     index = index or SessionIndex(settings=settings)
+    settings.sessions_root = str(index.root)
     try:
         available = index.root.is_dir()
     except OSError:
@@ -195,6 +216,7 @@ def create_app(index: SessionIndex | None = None,
         # A saved root may be on an unmounted or inaccessible drive.
         DEFAULT_ROOT.mkdir(parents=True, exist_ok=True)
         index.set_root(DEFAULT_ROOT)
+        settings.sessions_root = str(index.root)
     frames = FrameService(index)
     app = FastAPI(title='datacollection Web Platform', version='0.1.0')
     # Same-origin app (page + API both served from 127.0.0.1:<port>) — CORS is
@@ -235,6 +257,8 @@ def create_app(index: SessionIndex | None = None,
             reset_frame_cache()
             _PRELOAD_REGISTRY.reset()
             settings.remember(new_root)
+            if body.sync_export:
+                settings.remember_export_root(Path(new_root) / '_exports')
             settings.save()
             applied = None
             if body.sync_acquisition:
@@ -243,6 +267,57 @@ def create_app(index: SessionIndex | None = None,
             out['previous'] = previous
             out['acquisition_applied'] = applied
             return out
+
+    @app.put('/api/settings/export')
+    def set_export_root(body: ExportRootIn):
+        with index.mutation_lock:
+            try:
+                if not body.path.strip():
+                    raise ValueError('导出路径不能为空')
+                root = Path(body.path.strip()).expanduser().resolve()
+                root.mkdir(parents=True, exist_ok=True)
+                updated = replace(settings)
+                updated.remember_export_root(root)
+                updated.save(require_success=True)
+                settings.export_root = updated.export_root
+                settings.recent_export_roots = updated.recent_export_roots
+            except (OSError, ValueError) as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return _root_info(index, settings)
+
+    @app.get('/api/export/schemes')
+    def export_schemes():
+        return {'schemes': [scheme.public() for scheme in list_export_schemes()]}
+
+    @app.get('/api/export/candidates')
+    def export_candidates():
+        with index.mutation_lock:
+            return dict(candidates=scan_batch_candidates(index.root), effective_export_root=settings.effective_export_root(),
+                        batch_name=batch_name())
+
+    @app.post('/api/export/batch', status_code=202)
+    def start_batch(body: BatchExportIn):
+        with index.mutation_lock:
+            if _acquisition.running():
+                raise HTTPException(409, '采集期间无法生成数据集')
+            try:
+                available = {row['name'] for row in scan_batch_candidates(index.root) if row['eligible']}
+                sessions = list(dict.fromkeys(body.sessions))
+                if not set(sessions) <= available:
+                    raise ValueError('包含未知或未验收的会话')
+                schemes = resolve_export_schemes(body.schemes)
+                name = path_component(body.batch_name if body.batch_name is not None else batch_name())
+                if body.out_root is not None and not body.out_root.strip():
+                    raise ValueError('导出路径不能为空')
+                root = Path(body.out_root or settings.effective_export_root()).expanduser().resolve()
+                target = root / name
+                if target.exists() and (not target.is_dir() or any(target.iterdir())):
+                    raise ValueError('导出目录非空')
+            except (ValueError, OSError) as exc:
+                raise HTTPException(422, str(exc)) from exc
+            argv = ['interfaces.cli', 'dataset', 'batch-export', '--root', str(index.root.resolve()), '--out', str(target),
+                    *[f'--session={item}' for item in sessions], *[f'--scheme={scheme.id}' for scheme in schemes]]
+            return _pipeline.start('dataset-batch-export', '批量导出数据集', argv, data_root=index.root)
 
     @app.get('/api/fs/drives')
     def fs_drives():
@@ -311,6 +386,7 @@ def create_app(index: SessionIndex | None = None,
                         'errors': info.get('errors', [])})
         return {'configs': out, 'rejected_configs': rejected,
                 'launcher': str(WEB_LAUNCHER) if WEB_LAUNCHER.exists() else None,
+                'code_version': server_code_version, 'pid': server_pid,
                 'status': _acquisition.status(),
                 'start_checks': True,
                 'suggested_name': suggest_session_name()}
@@ -594,7 +670,7 @@ def create_app(index: SessionIndex | None = None,
         if not confirm:
             cleaned = False
             try:
-                if (session / CLEANING_REL).is_file():
+                if WorkbenchState(session).read('cleaning') is not None:
                     workbench = create_dataset_workbench(session)
                     cleaned = workbench.cleaning_status()['ready']
             except (OSError, KeyError, TypeError, ValueError) as exc:
@@ -664,7 +740,7 @@ def create_app(index: SessionIndex | None = None,
 
     # ------------------------------------------------------- task hierarchy
     from interfaces.web.routers import register_v1_routers
-    register_v1_routers(app, index)
+    register_v1_routers(app, index, settings=settings)
 
     # ---------------------------------------------------------------- static
     if STATIC_DIR.is_dir():
@@ -698,6 +774,9 @@ def _root_info(index: SessionIndex, settings: WebSettings) -> dict:
         'disk': fs_browse.disk_usage(index.root),
         'n_sessions': len(index.list_sessions()),
         'recent_roots': settings.existing_recent(),
+        'export_root': settings.export_root,
+        'effective_export_root': settings.effective_export_root(),
+        'recent_export_roots': settings.recent_export_roots,
         'acquisition': _acquisition_info(),
     }
 
@@ -779,7 +858,6 @@ def _client_is_local(request: Request) -> bool:
 
 def main() -> None:
     import logging
-    import os
 
     import uvicorn
 

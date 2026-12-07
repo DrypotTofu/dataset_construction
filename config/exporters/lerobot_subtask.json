@@ -1,4 +1,5 @@
 {
+  "scheme": {"id": "lerobot_subtask", "name": "按子任务拆分 LeRobot", "description": "将每个可导出的子任务区间构建为独立 Episode，并将子任务指令写入 LeRobot"},
   "dataset": {
     "format": "lerobot",
     "format_version": "3.0",
@@ -6,7 +7,7 @@
     "instruction_level": "subtask",
     "on_invalid": "reject",
     "video_codec": "libx264",
-    "chunk_steps": 60,
+    "chunk_steps": 1,
     "min_duration_s": 0,
     "preserve_source_timestamps": true
   }

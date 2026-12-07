@@ -17,26 +17,29 @@ import uvicorn
 
 from interfaces.web.app import DEFAULT_PORT, WEB_LAUNCHER, create_app
 from infrastructure.config.service_logging import UVICORN_LOG_CONFIG, configure_logging
+from infrastructure.version import detect_code_version
 
 HOST = '127.0.0.1'
 PORT_ATTEMPTS = 10
 logger = logging.getLogger(__name__)
 
 
-def _running_here(port: int) -> bool:
+def _running_here(port: int, code_version: str) -> tuple[str, dict] | None:
     with closing(HTTPConnection(HOST, port, timeout=0.75)) as conn:
         try:
             conn.request('GET', '/api/acquisition/configs')
             response = conn.getresponse()
             if response.status != 200:
-                return False
+                return None
             info = json.loads(response.read(65536))
         except (OSError, HTTPException, ValueError):
-            return False
+            return None
     if not isinstance(info, dict):
-        return False
+        return None
     launcher = info.get('launcher')
-    return isinstance(launcher, str) and Path(launcher) == WEB_LAUNCHER
+    if not isinstance(launcher, str) or Path(launcher) != WEB_LAUNCHER:
+        return None
+    return ('same_version' if info.get('code_version') == code_version else 'stale_version', info)
 
 
 def _open_when_ready(server: uvicorn.Server, url: str) -> None:
@@ -57,6 +60,7 @@ def _run(argv: list[str] | None = None) -> int:
     if not 1 <= args.port <= 65535:
         parser.error('--port must be between 1 and 65535')
 
+    code_version = detect_code_version()
     for port in range(args.port, min(args.port + PORT_ATTEMPTS, 65536)):
         url = f'http://{HOST}:{port}/'
         with socket.socket() as listener:
@@ -65,11 +69,20 @@ def _run(argv: list[str] | None = None) -> int:
             try:
                 listener.bind((HOST, port))
             except OSError:
-                if _running_here(port):
-                    print(f'Opening the running Web platform at {url}', flush=True)
-                    if not args.no_browser:
-                        webbrowser.open(url)
-                    return 0
+                running = _running_here(port, code_version)
+                if running is not None:
+                    status, info = running
+                    if status == 'same_version':
+                        print(f'Opening the running Web platform at {url}', flush=True)
+                        if not args.no_browser:
+                            webbrowser.open(url)
+                        return 0
+                    pid = info.get('pid') or 'unknown'
+                    old_version = info.get('code_version') or 'not reported'
+                    print(f'WARNING: Port {port} is occupied by an outdated Web platform '
+                          f'(PID: {pid}, code version: {old_version}). '
+                          'You can close its old terminal window to stop it. '
+                          'Trying the next port for the current version.', flush=True)
                 continue
 
             config = uvicorn.Config(create_app(), host=HOST, port=port,

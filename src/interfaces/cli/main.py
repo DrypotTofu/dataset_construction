@@ -17,8 +17,8 @@ from infrastructure.process.job_execution import run_operation
 from application.export.workbench import WorkbenchConflict
 from interfaces.cli.alignment import _add_adjust_args, _add_force_args, cmd_adjust
 from interfaces.cli.annotation import _add_annotate_args, cmd_annotate
-from interfaces.cli.export import cmd_generate, cmd_quality
-from interfaces.cli.session import _add_profile, _job_params, _profile, _session, cmd_manifest
+from interfaces.cli.export import cmd_batch_export, cmd_generate, cmd_quality
+from interfaces.cli.session import _add_profile, _job_params, _profile, _session, add_session_commands, cmd_manifest
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -29,6 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_profile(manifest)
     manifest.add_argument('--out', default=None)
     manifest.set_defaults(func=cmd_manifest)
+    add_session_commands(sub)
 
     adjust = sub.add_parser('adjust', help='manual time-axis adjustment')
     adjust_sub = adjust.add_subparsers(dest='action', required=True)
@@ -78,7 +79,14 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument('--source-key', required=True)
     generate.add_argument('--episode', action='append', required=True)
     generate.add_argument('--out', default=None)
+    generate.add_argument('--scheme', action='append', default=argparse.SUPPRESS)
     generate.set_defaults(func=cmd_generate)
+    batch = dataset_sub.add_parser('batch-export')
+    for name in ('root', 'out', 'batch-name'):
+        batch.add_argument('--' + name)
+    for name in ('session', 'scheme'):
+        batch.add_argument('--' + name, action='append')
+    batch.set_defaults(func=cmd_batch_export)
     return parser
 
 
@@ -106,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f'conflict: {exc}', file=sys.stderr)
         return 4
     except (RevisionError, AdjustmentError, EpisodeBuildError, InvalidDataError, AnnotationError, VocabularyError,
-            FileNotFoundError, FileExistsError) as exc:
+            FileNotFoundError, FileExistsError, ValueError) as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2
     except JobCancelled as exc:

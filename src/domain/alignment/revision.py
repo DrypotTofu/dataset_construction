@@ -103,8 +103,11 @@ def _as_bool(value: Any) -> bool:
 def timeline_rows_from_grid(grid_rows: Iterable[dict[str, Any]],
                             stream_ids: Iterable[str]) -> list[dict[str, Any]]:
     """Convert wide alignment rows into long ``TimelineSample`` rows."""
-    stream_ids = tuple(stream_ids)
-    out: list[dict[str, Any]] = []
+    return list(iter_timeline_rows(grid_rows, stream_ids))
+
+
+def iter_timeline_rows(grid_rows: Iterable[dict[str, Any]], stream_ids: Iterable[str]):
+    columns = [(stream_id, stream_column_key(stream_id)) for stream_id in stream_ids]
     for row in grid_rows:
         timestamp = row.get('timeline_timestamp_ns')
         if timestamp in (None, ''):
@@ -112,8 +115,7 @@ def timeline_rows_from_grid(grid_rows: Iterable[dict[str, Any]],
         ts = parse_ns(timestamp)
         flags = str(row.get('quality_flags') or '')
         valid = _as_bool(row.get('valid'))
-        for stream_id in stream_ids:
-            key = stream_column_key(stream_id)
+        for stream_id, key in columns:
             source_sample_id = row.get(f'{key}.source_sample_id')
             if source_sample_id in (None, ''):
                 continue
@@ -123,7 +125,7 @@ def timeline_rows_from_grid(grid_rows: Iterable[dict[str, Any]],
             aligned = row.get(f'{key}.aligned_timestamp_ns')
             if any(value in (None, '') for value in (source, auto, aligned)):
                 continue
-            out.append({
+            yield {
                 'timeline_timestamp_ns': ts,
                 'stream_id': stream_id,
                 'source_sample_id': str(source_sample_id),
@@ -136,5 +138,4 @@ def timeline_rows_from_grid(grid_rows: Iterable[dict[str, Any]],
                 'valid': 'true' if (_as_bool(row.get(f'{key}.in_range', valid))
                                     and _as_bool(row.get(f'{key}.gap_ok', valid))) else 'false',
                 'quality_flags': flags,
-            })
-    return out
+            }

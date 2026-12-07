@@ -36,13 +36,14 @@ class InvalidSample:
         return {'index': self.index, 'fields': self.fields}
 
 
-def scan_invalid(ir: EpisodeIR) -> list[InvalidSample]:
+def scan_invalid(ir: EpisodeIR, *, include_marked_invalid: bool = True) -> list[InvalidSample]:
     """Find invalid source samples and values outside the exporter numeric domain."""
     found: list[InvalidSample] = []
     state_names = list(ir.state_spec.names) if ir.state_spec else []
     action_names = list(ir.action_spec.names) if ir.action_spec else []
     for sample in ir.samples:
-        fields = list(sample.quality_flags or ('valid=false',)) if not sample.valid else []
+        fields = (list(sample.quality_flags or ('valid=false',))
+                  if include_marked_invalid and not sample.valid else [])
         state = np.asarray(sample.state, dtype=np.float64)
         bad = ~np.isfinite(state) | (np.abs(state) > _FLOAT32_LIMIT)
         fields.extend(state_names[i] if i < len(state_names) else f'state[{i}]'

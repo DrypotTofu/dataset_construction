@@ -43,6 +43,7 @@ from infrastructure.config.acquisition import load_config
 from infrastructure.config.service_logging import ACQUISITION_LOG_REDIRECTED, configure_logging
 from infrastructure.runtime_paths import config_path
 from infrastructure.process.stop_signal import StopSignal, stdin_is_tty
+from interfaces.cli.session import report_capture_audit
 
 
 logger = logging.getLogger(__name__)
@@ -177,6 +178,9 @@ def main() -> int:
     except Exception as exc:
         stop_event.set()
         logger.error('Acquisition did not start: %s', exc)
+        if (session.session_dir / 'session.json').is_file():
+            print(f'Session stopped. Data saved to: {session.session_dir}', flush=True)
+            return report_capture_audit(session.session_dir) or 1
         return 1
     started_at = time.monotonic()
     status_thread = None
@@ -210,6 +214,7 @@ def main() -> int:
     except Exception as exc:
         reason = 'control_failure'
         stop_error = exc
+        session.failure = str(exc) or type(exc).__name__
         logger.exception('Recording control failed')
     finally:
         elapsed = time.monotonic() - started_at
@@ -238,6 +243,9 @@ def main() -> int:
     print(f'=== ACQ DONE dir={session.session_dir} '
           f'samples={" ".join(f"{k}={v}" for k, v in sorted(samples.items()))}',
           flush=True)
+    audit_code = report_capture_audit(session.session_dir)
+    if audit_code:
+        return audit_code
     if stop_error is not None:
         return 1
     if failed := session.failed_sources():

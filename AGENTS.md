@@ -4,24 +4,29 @@
 
 ### Source code
 
-- `src/domain/` holds the session, stream, annotation, Episode, and quality
-  models. `alignment/` holds timestamp matching and clock fitting, and
-  `kinematics/` holds transforms and forward kinematics. Keep this layer
-  independent of filesystem operations, SDKs, and the other project layers.
+- `src/domain/` holds the session, stream, annotation, Episode, quality,
+  structured diagnostics (`diagnostics.py`), and middle-95% post-capture audit
+  (`acquisition_audit.py`) models. `alignment/` holds timestamp matching and
+  clock fitting, and `kinematics/` holds transforms and forward kinematics.
+  Keep this layer independent of filesystem operations, SDKs, and the other
+  project layers.
 - `src/application/` orchestrates use cases. `acquisition/` manages recording
   sessions and defines the data-source contract. `alignment/`, `review/`,
   `annotation/`, `episode/`, and `export/` coordinate the dataset workflow.
   `analysis/`, `calibration/`, and `jobs/` hold analysis, calibration, and
   background task logic. The workbench is the entry point for cleaning,
   annotation, Episode acceptance, and export. The CLI exposes `adjust`,
-  `annotate validate`, and `dataset check/generate`. Application code depends on domain contracts and its
+  `annotate validate`, `session audit`, and `dataset check/generate/batch-export`. Application code depends on domain contracts and its
   own ports. Wire concrete adapters in infrastructure or at an entry point.
 - `src/infrastructure/` implements integrations. `acquisition/` contains HWS,
   MVS, TwinCAT, and offline reserved-arm adapters, plus camera workers and
-  preflight checks. `config/` loads settings and profiles, `persistence/` reads
-  and writes session and task artifacts, `video/` handles frame and video I/O,
-  `process/` runs recording and background jobs, and `exporters/` implements
-  LeRobot and Open-H. `runtime_paths.py` resolves source and installed paths.
+  preflight checks. `config/` loads settings, profiles, and exporter schemes,
+  `persistence/` reads and writes compact session artifacts (`alignment/*/meta.json`,
+  `annotations/workbench/state.json`, `session.json["capture_audit"]`) and task
+  state, `video/` handles frame I/O (unified `by_source` Web preview cache) and
+  video encoding, `process/` runs recording and background jobs, and
+  `exporters/` implements LeRobot and Open-H. `runtime_paths.py` resolves
+  source and installed paths.
 - `src/interfaces/cli/` exposes the unified CLI, standalone capture and
   processing commands, and project-specific maintenance commands such as
   hardware preflight, LeRobot round-trip verification, and video composition.
@@ -74,7 +79,8 @@ Git ignores `data/`, `log/`, and `var/`. Create runtime directories on demand.
 | --- | --- |
 | Root layout, module moves, or public commands | Update the structure and examples in `README.md` and this file. Record renamed public paths in `docs/architecture/migration-map.md` and update the affected guide or tool index. |
 | Device sources, YAML fields, or timestamp semantics | Check the source registry, domain config rules, YAML loader, default YAML and affected examples. Update `docs/guides/acquisition.md` and check the relevant hardware preflight or offline acquisition entry point. |
-| Session layout, artifact format, or export contract | Update the affected producers and readers together, including Web, CLI and exporters where applicable. Verify an existing session remains readable and document new or migrated output paths in the relevant guide. |
+| Session layout, artifact format, or export contract | Update the affected producers and readers together, including Web, CLI and exporters where applicable. Tag temporary old-session fallbacks with `# LEGACY-COMPAT(remove-after-v2): ...` and document new or migrated output paths in the relevant guide. |
+| Quality checks, audit rules, or Web diagnostics | Register stable `E-`/`W-` error codes and Chinese copy in `src/domain/diagnostics.py`, preserve frame-reuse human-review exemptions (`_FRAME_REUSE_CHECKS`), and verify rendering via `renderDiagnosticItem`. |
 | Default configuration, dependencies, or wheel assets | Edit templates under `config/`. For dependency or packaging changes, update `pyproject.toml`, `environment.yml`, and `requirements.txt` as applicable. Check that the installed wheel contains the affected config or Web assets and exposes the documented commands. |
 | State, cache, or log locations | Update `src/infrastructure/runtime_paths.py`, its consumers, `.gitignore` and `docs/guides/runtime.md` as applicable. Check paths from both the source checkout and the installed wheel, including worker subprocesses. |
 | Web entry point or launcher | Update the launch instructions in `README.md` and `docs/guides/runtime.md`. Verify the Windows launcher and its log hints. Save batch files as GBK with CRLF. |
@@ -96,4 +102,7 @@ and session layout helpers live in `infrastructure.config.acquisition` and
 
 HWS selects by `device_name`. MVS selects by `ip_address`. Each camera uses a
 distinct `stream_id`. Omitting an MVS `fps` leaves the device setting intact.
-The alignment grid is configured separately. [Acquisition guide](docs/guides/acquisition.md)
+The alignment grid is configured separately. Recordings automatically run the
+middle-95% post-capture completeness audit (`session.json["capture_audit"]`,
+exit code `2` on failure while retaining data; re-runnable via
+`datacollection session audit`). [Acquisition guide](docs/guides/acquisition.md)

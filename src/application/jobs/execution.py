@@ -3,10 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from pathlib import Path
 from typing import ContextManager, Protocol
-
-CLEANING_REL = Path('annotations') / 'workbench' / 'cleaning.json'
 
 
 class JobCancelled(RuntimeError):

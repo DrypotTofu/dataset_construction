@@ -14,11 +14,9 @@ def main() -> int:
     session = parser.parse_args().session
     adjuster = create_alignment_adjuster(session)
     revision = adjuster.current_revision()
-    if revision:
-        quality = adjuster.store.read_quality(revision)
-    else:
-        path = adjuster.materialize_auto() / 'quality.json'
-        quality = json.loads(path.read_text(encoding='utf-8'))
+    if not revision:
+        adjuster.materialize_auto()
+    quality = adjuster.store.read_quality(revision)
     print(json.dumps(quality, ensure_ascii=False, indent=2))
     return 0 if quality['ok'] else 1
 

@@ -4,14 +4,15 @@ from __future__ import annotations
 from pathlib import Path
 
 from application.alignment.adjuster import AlignmentAdjuster
-from infrastructure.persistence.input_snapshot import input_snapshot
+from infrastructure.persistence.input_snapshot import capture_fingerprints
 from domain.adjustments import AdjustmentError
 from domain.session import SessionManifest
 from infrastructure.config.profiles import EffectiveProfile, build_effective_profile, default_processing_profile
 from infrastructure.persistence.alignment_inputs import build_alignment, load_camera_track
 from infrastructure.persistence.alignment_revisions import RevisionStore, _write_csv_atomic
-from infrastructure.persistence.atomic_io import atomic_write_json, file_lock, read_json, sha256_file
-from infrastructure.persistence.lineage import ArtifactRecord, read_lineage, write_lineage
+from infrastructure.persistence.alignment_meta import matches_files, read_meta, save_meta
+from infrastructure.persistence.atomic_io import file_lock, file_fingerprint
+from infrastructure.persistence.lineage import ArtifactRecord, LineageRecord, read_lineage
 from infrastructure.persistence.session_reader import build_session_manifest
 from infrastructure.version import detect_code_version
 
@@ -24,24 +25,29 @@ class FileAlignmentWorkspace(RevisionStore):
         return load_camera_track(self.session_dir, stream)
 
     def baseline_manifest(self):
-        return read_json(self.root / 'auto' / 'manifest.json') or {}
+        return read_meta(self.root / 'auto')['manifest']
 
-    def save_baseline(self, rows, timeline, quality, manifest):
+    def save_baseline(self, rows, quality, manifest):
         out = self.root / 'auto'
         out.mkdir(parents=True, exist_ok=True)
         _write_csv_atomic(out / 'grid.csv', rows)
-        _write_csv_atomic(out / 'timeline.csv', timeline)
-        atomic_write_json(out / 'quality.json', quality)
-        atomic_write_json(out / 'manifest.json', {
-            **manifest, 'grid_sha256': sha256_file(out / 'grid.csv'),
-        })
+        record = ArtifactRecord(path=str(out), kind='alignment', session_id=manifest['session_id'],
+                                config_hash=manifest['config_hash'], code_version=manifest['code_version'])
+        save_meta(out, dict(manifest, grid_size=len(rows)), quality,
+                  LineageRecord(record.session_id, record).to_dict())
+        # LEGACY-COMPAT(remove-after-v2): remove superseded split files after writing consolidated meta.json
+        for name in ('manifest.json', 'quality.json', 'timeline.csv', 'lineage.json'):
+            (out / name).unlink(missing_ok=True)
         return out
 
     def rebuild_lock(self, timeout_s):
         return file_lock(self.root / 'rebuild', timeout_s=timeout_s, stale_after_s=3600.0)
 
     def capture_hashes(self):
-        return input_snapshot(self.session_dir)['capture_sha256']
+        return capture_fingerprints(self.session_dir)
+
+    def matches_capture(self, manifest, actual):
+        return matches_files(self.session_dir, manifest.get('capture_sha256'), actual)
 
     def input_hashes(self, manifest):
         hashes = {}
@@ -49,10 +55,10 @@ class FileAlignmentWorkspace(RevisionStore):
             if spec.modality == 'image':
                 path = self.session_dir / spec.path / 'metadata.csv'
                 if path.is_file():
-                    hashes[f'{spec.path}/metadata.csv'] = sha256_file(path)
+                    hashes[f'{spec.path}/metadata.csv'] = file_fingerprint(path)
             elif spec.modality == 'robot_state':
                 for path in sorted((self.session_dir / spec.path).glob('robot_pose_arm*/twincat_poses.csv')):
-                    hashes[path.relative_to(self.session_dir).as_posix()] = sha256_file(path)
+                    hashes[path.relative_to(self.session_dir).as_posix()] = file_fingerprint(path)
         return hashes
 
     def stale_artifacts(self, revision):
@@ -68,16 +74,16 @@ class FileAlignmentWorkspace(RevisionStore):
                 stale.append(name)
         return stale
 
-    def write_lineage(self, current, previous):
-        metadata = current.manifest
+    def revision_lineage(self, revision, metadata, previous):
         session_id = metadata['session_id']
         parent = ArtifactRecord(
             path=str(previous.path) if previous else 'alignment/auto',
             kind='alignment', session_id=session_id, alignment_revision=metadata['base_revision'])
-        write_lineage(current.path / 'lineage.json', ArtifactRecord(
-            path=str(current.path), kind='alignment', session_id=session_id,
-            alignment_revision=current.revision, config_hash=metadata['config_hash'],
-            code_version=metadata['code_version'], job_id=metadata['job_id']), [parent])
+        record = ArtifactRecord(
+            path=str(self.revision_dir(revision)), kind='alignment', session_id=session_id,
+            alignment_revision=revision, config_hash=metadata['config_hash'],
+            code_version=metadata['code_version'], job_id=metadata['job_id'])
+        return LineageRecord(session_id, record, [parent]).to_dict()
 
 
 def create_alignment_adjuster(session_dir: str | Path, *, manifest: SessionManifest | None = None,

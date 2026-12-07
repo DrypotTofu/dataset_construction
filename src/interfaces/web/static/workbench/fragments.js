@@ -4,6 +4,10 @@
   const range = (bounds, first, last) => ({ start_ns: bounds[first], end_ns: bounds[last] });
   const reasonKey = (item) => item.start_ns + ':' + item.end_ns;
   const overlap = (a, b) => Math.max(0, Math.min(a[1], b[1]) - Math.max(a[0], b[0]));
+  const subtaskLabel = (item) => item?.label_zh || item?.label_en || item?.id;
+  const outcomeChoices = [['unknown', '未判定'], ['success', '成功'], ['failure', '失败']];
+  const defaultOutcomeKey = 'datacollection.defaultSubtaskOutcome.v1';
+  const outcomeOf = (item) => item.outcome || 'unknown';
 
   function retainedSpans(trim, kept, excluded) {
     const initial = kept.length
@@ -40,6 +44,15 @@
       this.redo = [];
       this.selected = null;
       this.splitPoints = null;
+      this.selectedSplit = null;
+      this.batchSelected = new Set();
+      this.lastBatchIndex = null;
+      this.batchScrollTop = 0;
+      this.defaultSubtaskOutcome = 'unknown';
+      try {
+        const stored = localStorage.getItem(defaultOutcomeKey);
+        if (outcomeChoices.some(([value]) => value === stored)) this.defaultSubtaskOutcome = stored;
+      } catch {}
       this.demonstrationOpen = false;
       this.eventName = '';
       this.subtask = this.task?.subtasks?.[0]?.id;
@@ -88,10 +101,12 @@
     }
 
     change(update, redraw = true) {
+      const previousIds = this.document.segments.map((item) => item.segment_id);
       this.undo.push(structuredClone(this.document));
       this.redo.length = 0;
       update(this.document);
       this.document.segments.sort((a, b) => this.index(a.start_ns) - this.index(b.start_ns));
+      this.pruneBatchSelection(previousIds);
       if (redraw) this.api.render();
       else this.api.updateNavigation();
     }
@@ -101,6 +116,7 @@
       to.push(structuredClone(this.document));
       this.document = from.pop();
       this.selected = null;
+      this.pruneBatchSelection();
       this.api.render();
     }
 
@@ -110,6 +126,28 @@
       this.baseline = structuredClone(this.document);
       this.base = payload.base_revision;
       this.migrate = false;
+      this.pruneBatchSelection();
+    }
+
+    pruneBatchSelection(previousIds) {
+      const ids = this.document.segments.map((item) => item.segment_id);
+      const valid = new Set(ids);
+      for (const id of this.batchSelected) if (!valid.has(id)) this.batchSelected.delete(id);
+      if (!previousIds || previousIds.length !== ids.length || ids.some((id, index) => id !== previousIds[index]))
+        this.lastBatchIndex = null;
+    }
+
+    setDefaultSubtaskOutcome(value) {
+      this.defaultSubtaskOutcome = value;
+      try { localStorage.setItem(defaultOutcomeKey, value); } catch {}
+    }
+
+    newSegment(bounds, subtask) {
+      const instruction = subtask.instructions[0];
+      const item = {...bounds, segment_id: crypto.randomUUID(), subtask_id: subtask.id,
+        instruction_id: instruction.id, instruction: instruction.text};
+      if (this.defaultSubtaskOutcome !== 'unknown') item.outcome = this.defaultSubtaskOutcome;
+      return item;
     }
 
     candidates() {
@@ -162,11 +200,12 @@
       for (const [i, item] of this.document.segments.entries()) {
         const [lo, hi] = this.span(item);
         if (i >= subtasks.length - 1 || item.subtask_id !== subtasks[i].id ||
-            lo !== previous || hi > end - (subtasks.length - i - 1)) break;
+            lo !== previous || hi <= lo || hi >= end) break;
         points.push(hi);
         previous = hi;
       }
       this.splitPoints = points;
+      this.selectedSplit = null;
       this.selected = null;
       this.api.message('');
       this.api.render();
@@ -174,16 +213,50 @@
 
     splitLimits(index) {
       const [start, end] = this.retained()[0];
-      const previous = this.splitPoints[index - 1] ?? start;
-      const next = this.splitPoints[index + 1] ?? end - (this.task.subtasks.length - index - 2);
-      return [previous + 1, next - 1];
+      return [(this.splitPoints[index - 1] ?? start) + 1,
+        (this.splitPoints[index + 1] ?? end) - 1];
+    }
+
+    insertSplitPoint(row) {
+      const points = this.splitPoints;
+      if (points === null) return;
+      const count = points.length;
+      const [start, end] = this.retained()[0];
+      if (points.includes(row)) return this.api.message('播放头已与现有分割点重合。');
+      if (count >= this.task.subtasks.length - 1) return this.api.message('所需分割点已全部添加。');
+      if (!Number.isInteger(row) || row <= start || row >= end)
+        return this.api.message('播放头必须位于保留范围内部，不能与起点或终点重合。');
+      const next = points.findIndex((point) => point > row);
+      const position = next < 0 ? count : next;
+      points.splice(position, 0, row);
+      this.selectedSplit = position;
+      const before = position === 0 ? '起点' : `分割点 ${position}`;
+      this.api.message(position < count
+        ? `已在${before}与原分割点 ${position + 1} 之间插入分割点 ${position + 1}，后续分割点已顺延重编号。`
+        : '');
+      this.api.render();
+    }
+
+    deleteSplitPoint() {
+      if (!this.splitPoints?.length) return;
+      const index = this.selectedSplit ?? this.splitPoints.length - 1;
+      this.splitPoints.splice(index, 1);
+      this.selectedSplit = null;
+      this.api.message(`已删除分割点 ${index + 1}，剩余分割点已重编号。`);
+      this.api.render();
+    }
+
+    splitBoundaryLabel(index) {
+      const subtasks = this.task.subtasks;
+      return `${subtaskLabel(subtasks[index])} 结束 → ${subtaskLabel(subtasks[index + 1])} 起点`;
     }
 
     setSplitPoint(index, row) {
       const [min, max] = this.splitLimits(index);
       if (!Number.isInteger(row) || row < min || row > max)
-        return this.api.message('分割点必须按顺序排列，并为每个子任务至少保留一帧。');
+        return this.api.message(`分割点 ${index + 1} 必须位于相邻边界之间（${this.api.time(min)} – ${this.api.time(max)}）。`);
       this.splitPoints[index] = row;
+      this.selectedSplit = index;
       this.api.message('');
       this.api.render();
     }
@@ -199,13 +272,12 @@
       const next = subtasks.map((subtask, i) => {
         const bounds = range(this.bounds, edges[i], edges[i + 1]);
         const match = existing.get(JSON.stringify([subtask.id, bounds.start_ns, bounds.end_ns]));
-        const instruction = subtask.instructions[0];
-        return match || {...bounds, segment_id: crypto.randomUUID(), subtask_id: subtask.id,
-          instruction_id: instruction.id, instruction: instruction.text};
+        return match || this.newSegment(bounds, subtask);
       });
       if (this.document.segments.some((item) => !next.includes(item)) &&
           !confirm('生成区间将替换边界或任务不同的已有片段，包括这些片段的恢复标记和结果。继续？')) return;
       this.splitPoints = null;
+      this.selectedSplit = null;
       this.selected = null;
       this.api.message('已生成 ' + next.length + ' 个子任务区间。');
       this.change((doc) => { doc.segments = next; });
@@ -259,13 +331,7 @@
             if (previous.end_ns !== spans.end_ns) delete previous.outcome;
             Object.assign(previous, spans);
           } else {
-            doc[field].push({
-              ...spans,
-              segment_id: crypto.randomUUID(),
-              subtask_id: node.id,
-              instruction_id: instruction.id,
-              instruction: instruction.text,
-            });
+            doc[field].push(this.newSegment(spans, node));
           }
           const item = previous || doc[field].at(-1);
           this.selected = {type: 'segment', id: item.segment_id, start, end};
@@ -454,7 +520,10 @@
     render(container) {
       const { el, button, actions, label } = this.api;
       const cleaning = this.mode === 'clean';
-      if (!cleaning) this.renderVocabulary(container);
+      if (!cleaning) {
+        this.renderVocabulary(container);
+        this.renderOutcomeControls(container);
+      }
       const controls = actions(
         button('撤销', () => this.history(this.undo, this.redo), !this.undo.length || this.splitPoints !== null),
         button('重做', () => this.history(this.redo, this.undo), !this.redo.length || this.splitPoints !== null),
@@ -567,22 +636,7 @@
         fields.append(label(title, field));
       }
       fields.append(
-        label(
-          '整段任务结果',
-          select(
-            [
-              ['unknown', '未判定'],
-              ['success', '成功'],
-              ['failure', '失败'],
-            ],
-            this.document.outcome || 'unknown',
-            null,
-            (outcome) =>
-              this.change((doc) => {
-                doc.outcome = outcome;
-              }),
-          ),
-        ),
+        this.taskOutcomeField(),
       );
       panel.append(fields);
       const eventLabel = el('input');
@@ -706,8 +760,10 @@
         for (const [i, item] of this.document[field].entries()) {
           const [start, end] = this.span(item);
           const id = item.segment_id || reasonKey(item);
-          const text =
-            type === 'segment' ? item.instruction : this.document.exclusion_reasons[id] || '排除';
+          const prefix = [item.outcome === 'success' ? '✓' : item.outcome === 'failure' ? '✗' : '',
+            item.corrective ? '↻' : ''].filter(Boolean).join(' ');
+          const text = type === 'segment' ? [prefix, item.instruction].filter(Boolean).join(' ')
+            : this.document.exclusion_reasons[id] || '排除';
           const block = fill(
             line,
             start,
@@ -748,16 +804,35 @@
       }
       if (this.splitPoints !== null) {
         const line = lane('分割点');
+        line.onclick = (event) => {
+          if (event.target !== line) return;
+          this.selectedSplit = null;
+          this.api.seek(this.pointerRow(line, event));
+          this.api.render();
+        };
         for (const [i, row] of this.splitPoints.entries()) {
-          const marker = this.timelineMarker(line, row, String(i + 1), () => this.api.seek(row));
-          marker.title = `分割点 ${i + 1} · ${this.api.time(row)}`;
+          const marker = this.timelineMarker(line, row, String(i + 1), () => {
+            this.selectedSplit = i;
+            this.api.seek(row);
+            this.api.render();
+          });
+          marker.title = `分割点 ${i + 1}：${this.splitBoundaryLabel(i)} · ${this.api.time(row)}`;
+          marker.setAttribute('aria-pressed', this.selectedSplit === i);
           marker.onpointerdown = (event) => {
             const [min, max] = this.splitLimits(i);
             const clamp = (position) => Math.max(min, Math.min(max, position));
-            this.drag(marker, event, (position, moved) => {
-              if (moved) this.setSplitPoint(i, clamp(position));
-            }, (ghost, position) => {
-              ghost.style.left = (100 * clamp(position) / this.last) + '%';
+            const snap = (position, pointerEvent) => {
+              const snapped = this.snapRow(line, pointerEvent, clamp(position), 'split-marker', i);
+              if (snapped !== clamp(snapped)) this.clearSnap();
+              return clamp(snapped);
+            };
+            this.drag(marker, event, (position, moved, pointerEvent) => {
+              if (!moved) return;
+              const next = snap(position, pointerEvent);
+              this.clearSnap();
+              this.setSplitPoint(i, next);
+            }, (ghost, position, pointerEvent) => {
+              ghost.style.left = (100 * snap(position, pointerEvent) / this.last) + '%';
             }, 'split-marker', line);
           };
         }
@@ -786,6 +861,107 @@
       scroll.onscroll = () => {
         this.scrollLeft = scroll.scrollLeft;
       };
+    }
+
+    taskOutcomeField() {
+      const { label, select } = this.api;
+      return label('整段任务结果', select(outcomeChoices, outcomeOf(this.document), null,
+        (outcome) => this.change((doc) => { doc.outcome = outcome; })));
+    }
+
+    renderOutcomeControls(container) {
+      const { actions, button, label, select } = this.api;
+      const controls = actions(this.taskOutcomeField(), label('新子任务默认预标记',
+        select(outcomeChoices, this.defaultSubtaskOutcome, null,
+          (value) => this.setDefaultSubtaskOutcome(value))));
+      if (this.document.segments.some((item) => outcomeOf(item) === 'unknown')) {
+        for (const [value, title] of outcomeChoices.slice(1)) {
+          controls.append(button(`将全部未判定设为${title}`, () =>
+            this.tagSegments((item) => outcomeOf(item) === 'unknown', {outcome: value})));
+        }
+      }
+      container.append(controls);
+    }
+
+    tagSegments(matches, {outcome, corrective}) {
+      const targets = this.document.segments.filter(matches).filter((item) =>
+        (outcome !== undefined && outcomeOf(item) !== outcome) ||
+        (corrective !== undefined && (!!item.corrective !== corrective ||
+          !corrective && item.recovery_start_ns != null)));
+      if (!targets.length) return;
+      this.change(() => {
+        for (const item of targets) {
+          if (outcome !== undefined) item.outcome = outcome;
+          if (corrective !== undefined) item.corrective = corrective;
+          if (corrective === false) delete item.recovery_start_ns;
+        }
+      });
+    }
+
+    toggleBatch(index, checked, extend) {
+      const anchor = extend ? this.lastBatchIndex ?? index : index;
+      for (const item of this.document.segments.slice(Math.min(anchor, index), Math.max(anchor, index) + 1)) {
+        if (checked) this.batchSelected.add(item.segment_id);
+        else this.batchSelected.delete(item.segment_id);
+      }
+      this.lastBatchIndex = index;
+      this.api.render();
+    }
+
+    renderBatchPanel(container, subtasks) {
+      const { actions, button, el } = this.api;
+      const segments = this.document.segments;
+      if (!segments.length) return;
+      const panel = el('section', undefined, 'workbench-batch-panel');
+      const hasSelection = this.batchSelected.size > 0;
+      const isSelected = (item) => this.batchSelected.has(item.segment_id);
+      const selectMatching = (matches) => {
+        this.batchSelected = new Set(segments.filter(matches).map((item) => item.segment_id));
+        this.lastBatchIndex = null;
+        this.api.render();
+      };
+      const tools = actions(
+        el('span', `已选 ${this.batchSelected.size} / ${segments.length}`),
+        button('全选', () => selectMatching(() => true)),
+        button('反选', () => selectMatching((item) => !isSelected(item))),
+        button('仅选未判定', () => selectMatching((item) => outcomeOf(item) === 'unknown')),
+        button('清空选择', () => selectMatching(() => false), !hasSelection),
+      );
+      const tags = actions(...outcomeChoices.map(([value, title]) =>
+        button(`设为${title}`, () => this.tagSegments(isSelected, {outcome: value}), !hasSelection)),
+        button('标记错误恢复', () => this.tagSegments(isSelected, {corrective: true}), !hasSelection),
+        button('取消错误恢复', () => this.tagSegments(isSelected, {corrective: false}), !hasSelection));
+      const list = el('ul', undefined, 'workbench-batch-list');
+      list.onscroll = () => { this.batchScrollTop = list.scrollTop; };
+      this.batchChecks = new Map();
+      for (const [index, item] of segments.entries()) {
+        const title = `${index + 1}. ${subtaskLabel(subtasks.get(item.subtask_id)) || item.subtask_id}`;
+        const checkbox = el('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = isSelected(item);
+        checkbox.setAttribute('aria-label', `选择 ${title}`);
+        this.batchChecks.set(item.segment_id, checkbox);
+        checkbox.onclick = (event) => {
+          this.batchScrollTop = list.scrollTop;
+          this.toggleBatch(index, checkbox.checked, event.shiftKey);
+          this.batchChecks.get(item.segment_id)?.focus({preventScroll: true});
+        };
+        const [start, end] = this.span(item);
+        const duration = Number(BigInt(item.end_ns) - BigInt(item.start_ns)) / 1e9;
+        const outcome = outcomeOf(item);
+        const name = button(title, () => this.pickSegment(item, true));
+        name.setAttribute('aria-pressed', this.selected?.id === item.segment_id);
+        const row = el('li');
+        row.append(checkbox, name, el('span', `${end - start} 帧 / ${duration.toFixed(2)} 秒`),
+          el('span', outcomeChoices.find(([value]) => value === outcome)?.[1] || '未判定',
+            `workbench-tag ${outcome}`));
+        if (item.corrective) row.append(el('span', '含恢复', 'workbench-tag'));
+        if (item.recovery_start_ns != null) row.append(el('span', '恢复帧已标', 'workbench-tag'));
+        list.append(row);
+      }
+      panel.append(el('h3', '子任务批量标记'), tools, tags, list);
+      container.append(panel);
+      list.scrollTop = this.batchScrollTop;
     }
 
     handles(line, clip, type, index, start, end, move) {
@@ -855,6 +1031,9 @@
         targets.add(start).add(end);
       };
       if (type !== 'trim') add(this.document.trim);
+      if (type === 'split-marker') {
+        for (const [start, end] of this.retained()) targets.add(start).add(end);
+      }
       for (const [field, kind] of [
         ['segments', 'segment'],
         ['excluded_ranges', 'exclude'],
@@ -986,6 +1165,7 @@
         el('p', help + ' 靠近参考线自动吸附，按住 Alt 可临时关闭。', 'workbench-track-help'),
       );
       const controls = actions();
+      let splitReference = null;
       const snap = el('input');
       snap.type = 'checkbox';
       snap.checked = this.snapEnabled;
@@ -1045,18 +1225,37 @@
         const subtasks = this.task.subtasks;
         const count = this.splitPoints.length;
         const required = subtasks.length - 1;
-        const next = subtasks[count + 1];
+        const selected = Number.isInteger(this.selectedSplit) && this.selectedSplit >= 0 && this.selectedSplit < count;
+        const index = selected ? this.selectedSplit : count;
+        const status = selected
+          ? `分割点 ${index + 1}/${required}（已选中） · ${this.splitBoundaryLabel(index)}`
+          : count < required
+            ? `分割点 ${count}/${required} · 当前：${count + 1}. ${subtaskLabel(subtasks[count])}（移至结束 / ${count + 2}. ${subtaskLabel(subtasks[count + 1])} 起点处添加分割点 ${count + 1}）`
+            : `分割点 ${count}/${required} · 末段：${subtasks.length}. ${subtaskLabel(subtasks.at(-1))}，全部边界已就绪，请点击「生成子任务区间」`;
         controls.append(
-          el('span', `分割点 ${count}/${required}` + (next ? ` · 下一步 ${next.label_zh || next.label_en || next.id}` : '')),
-          button('在播放头添加分割点', () => this.setSplitPoint(count, this.api.row()), count === required),
-          button('删除最后一个分割点', () => { this.splitPoints.pop(); this.api.render(); }, !count),
+          el('span', status),
+          button('在播放头添加分割点', () => this.insertSplitPoint(this.api.row()), count === required),
+          button('选中点移至播放头', () => this.setSplitPoint(index, this.api.row()), !selected),
+          button(selected ? '删除选中分割点' : '删除最后一个分割点', () => this.deleteSplitPoint(), !count),
           button('生成子任务区间', () => this.finishSplit(), count !== required),
           button('退出分割点模式', () => {
             this.splitPoints = null;
+            this.selectedSplit = null;
             this.api.message('');
             this.api.render();
           }),
         );
+        if (index < required) {
+          splitReference = el('div', undefined, 'workbench-split-reference');
+          for (const [item, title, boundary] of [
+            [subtasks[index], '结束边界', subtasks[index].end_boundary_zh || subtasks[index].end_boundary_en],
+            [subtasks[index + 1], '开始边界', subtasks[index + 1].start_boundary_zh || subtasks[index + 1].start_boundary_en],
+          ]) {
+            const card = el('section');
+            card.append(el('strong', `${subtaskLabel(item)} · ${title}`), el('div', boundary || '—'));
+            splitReference.append(card);
+          }
+        }
       } else {
         const subtasks = this.task?.subtasks || [];
         const create = select(
@@ -1082,6 +1281,7 @@
           el('span', `${this.api.time(this.selected.start)} – ${this.api.time(this.selected.end)}`),
         );
       container.append(controls);
+      if (splitReference) container.append(splitReference);
       if (this.mode === 'language' && this.splitPoints === null) this.renderSubtaskPanel(container);
     }
 
@@ -1138,7 +1338,7 @@
       instruction.disabled = !segment;
       instruction.title = segment?.instruction || '';
 
-      const outcome = select([['unknown', '未判定'], ['success', '成功'], ['failure', '失败']],
+      const outcome = select(outcomeChoices,
         segment?.outcome || 'unknown', null, (value) => this.change(() => { segment.outcome = value; }));
       outcome.disabled = !segment;
       const corrective = el('input');
@@ -1174,6 +1374,7 @@
         flags, status, recovery, tools);
       panel.append(reference, editor);
       container.append(panel);
+      this.renderBatchPanel(container, subtasks);
     }
   }
 

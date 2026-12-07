@@ -15,6 +15,7 @@ from typing import Any
 from application.export.base import DatasetExporter, ExportPlan
 from domain.episode_ir import EpisodeIR
 from infrastructure.persistence.atomic_io import atomic_text_writer
+from infrastructure.video.quality import inspect_frame
 
 SCHEMA_VERSION = 0.1
 
@@ -29,11 +30,19 @@ class OpenHExporter(DatasetExporter):
     def to_episode(self, episode: EpisodeIR) -> dict[str, Any]:
         observations = []
         roots = {}
+        sizes = dict(self.profile.image_sizes)
+        checked = set()
         for sample in episode.samples:
             images = {}
             for stream_id in sample.frames:
                 path = self._frame_path(episode, sample, stream_id)
-                root = self.frame_roots[stream_id]
+                if (stream_id, path) not in checked:
+                    size, _ = inspect_frame(path, metrics=False)
+                    expected = sizes.setdefault(stream_id, size)
+                    if size != tuple(expected):
+                        raise ValueError(f'{path}: frame size {size} != {expected}')
+                    checked.add((stream_id, path))
+                root = self._frame_root(episode, stream_id)
                 roots[stream_id] = str(root)
                 images[stream_id] = path.relative_to(root).as_posix()
             observations.append({

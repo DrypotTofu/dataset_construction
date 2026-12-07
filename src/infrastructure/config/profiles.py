@@ -155,6 +155,8 @@ def load_profile(path: str | Path) -> dict[str, Any]:
         raise ConfigError(f'{p}: unsupported profile extension {p.suffix!r}')
     if not isinstance(data, dict):
         raise ConfigError(f'{p}: profile must be a mapping at top level')
+    if 'dataset' in data:
+        data.pop('scheme', None)
     return data
 
 

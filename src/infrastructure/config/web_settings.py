@@ -32,6 +32,17 @@ class WebSettings:
     sessions_root: str = str(DEFAULT_ROOT)
     recent_roots: list[str] = field(default_factory=list)
     path: Path = SETTINGS_PATH
+    export_root: str = ''
+    recent_export_roots: list[str] = field(default_factory=list)
+
+    def effective_export_root(self) -> str:
+        return self.export_root or str(Path(self.sessions_root) / '_exports')
+
+    def remember_export_root(self, root: str | Path) -> None:
+        if not str(root).strip():
+            raise ValueError('导出路径不能为空')
+        self.recent_export_roots = self._recent_roots([str(root), *self.recent_export_roots])
+        self.export_root = self.recent_export_roots[0]
 
     # ------------------------------------------------------------------ load
     @classmethod
@@ -53,17 +64,23 @@ class WebSettings:
         if isinstance(root, str) and root.strip():
             s.sessions_root = root.strip()
         recent = raw.get('recent_roots')
+        s.export_root = next(iter(cls._recent_roots([raw.get('export_root')])), '')
+        if isinstance(raw.get('recent_export_roots'), list):
+            s.recent_export_roots = cls._recent_roots(raw['recent_export_roots'])
         if isinstance(recent, list):
             s.recent_roots = cls._recent_roots(recent)
         return s
 
-    def save(self) -> None:
+    def save(self, *, require_success: bool = False) -> None:
         payload = {'version': VERSION,
+                   'export_root': self.export_root, 'recent_export_roots': self.recent_export_roots,
                    'sessions_root': self.sessions_root,
                    'recent_roots': self.recent_roots}
         try:
             atomic_write_json(self.path, payload)
         except OSError:
+            if require_success:
+                raise
             logger.warning('Could not persist Web settings to %s', self.path, exc_info=True)
 
     # ----------------------------------------------------------------- write

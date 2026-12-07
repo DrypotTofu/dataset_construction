@@ -33,6 +33,7 @@
 
 ## 报告
 
+- [VLGP_平台优化与功能升级技术报告_20261207](reports/VLGP_平台优化与功能升级技术报告_20261207.md)
 - [gripper_analysis_T1_20260816](reports/gripper_analysis_T1_20260816.json)
 - [VLGP_机械学院交流_数据采集与对齐_20260820](reports/VLGP_机械学院交流_数据采集与对齐_20260820.md)
 - [VLGP_评审决策与MDH说明_20260830](reports/VLGP_评审决策与MDH说明_20260830.md)

@@ -27,6 +27,8 @@ const hiddenCameras = (() => {
 })();
 const PRELOAD_NOTICE_MS = 4800;
 const FRAME_CACHE_LIMIT = 192; // per camera
+const PREVIEW_CACHE_LIMIT = 320;
+const LOADING_BADGE_DELAY = 120;
 const PLAYBACK_BUFFER = 16; // decoded browser frames ahead during playback
 const PLAYBACK_REFILL = 8;
 const MOTION_POINTS = 2000; // motion-curve pixel budget (server downsample)
@@ -97,9 +99,18 @@ const state = {
   statusTimer: null, // debounce for row-status fetches
   frameCache: {}, // cam -> Map(row -> decoded Image) active-revision cache
   alignmentPreview: null, // temporary row -> sample mapping; never edits the active revision
-  previewFrameCache: {}, // isolated decoded frames for the temporary alignment preview
+  previewFrameCache: {}, // cam -> Map(sample_id -> Image)
+  previewController: new AbortController(),
+  previewWarmSeq: 0,
+  previewWarm: {},
+  previewPending: {},
   crit: {}, // cam -> {inFlight} one coalesced critical fetch per cam
   lastDraw: {}, // cam -> last row actually drawn (render-loop dedup)
+  hasDrawnImage: {},
+  loadingSince: {},
+  loadingTimer: {},
+  loadingTarget: {},
+  loadingBadge: {},
   rafId: null, // requestAnimationFrame render-loop handle
   frameController: new AbortController(),
   sessionPreload: null,
@@ -170,8 +181,20 @@ function quatToEulerDeg(q) {
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
-  if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+  if (!r.ok) {
+    const { detail } = await r.json().catch(() => ({}));
+    const error = typeof detail === 'string' ? detail : detail?.message || detail?.error;
+    throw new Error(error || `${r.status} ${r.statusText}`);
+  }
   return r.json();
+}
+
+function writeJson(path, method, body) {
+  return api(path, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
 }
 
 // ---------------------------------------------------- shared frontend core
@@ -205,6 +228,7 @@ function storeSession(name, info) {
 // failed quality gate, or just the active alignment revision.  The same data
 // comes from /api/sessions/{name} and is mirrored into the session store.
 function renderSessionHealth(info) {
+  window.datacollection?.workbench?.setCaptureAudit(state.session, info?.capture_audit);
   const el = $('session-health');
   if (!el) return;
   const stale = info && info.stale;
@@ -287,6 +311,13 @@ async function loadSessions() {
       const badge = document.createElement('span');
       badge.className = 'badge err';
       badge.textContent = '质量失败';
+      li.appendChild(badge);
+    }
+    if (s.capture_audit_ok === false) {
+      const badge = document.createElement('span');
+      badge.className = 'badge err';
+      badge.textContent = '采审异常';
+      badge.title = `采后审查发现 ${s.capture_audit?.error_count ?? 0} 项错误`;
       li.appendChild(badge);
     }
     const sub = document.createElement('span');
@@ -546,6 +577,40 @@ function renderAcq(info) {
   $('acq-hint').textContent = cfg + warn;
 }
 
+function joinExportPath(root, name) {
+  const separator = root.includes('\\') || /^[A-Za-z]:/.test(root) ? '\\' : '/';
+  return root.replace(/[\\/]+$/, '') + separator + name;
+}
+
+function renderExportSettings() {
+  $('export-dir-input').value = state.settings?.export_root || '';
+  $('export-dir-hint').textContent = `实际生效：${state.settings?.effective_export_root || '未知'}`;
+  const recent = $('export-dir-recent');
+  recent.replaceChildren();
+  for (const root of state.settings?.recent_export_roots || []) {
+    const chip = document.createElement('button');
+    chip.className = 'chip';
+    chip.textContent = root;
+    chip.onclick = () => { $('export-dir-input').value = root; };
+    recent.append(chip);
+  }
+}
+
+async function saveExportDir() {
+  const path = $('export-dir-input').value.trim();
+  if (!path) return setDialogMsg('请输入导出目录，或点击「默认 _exports」', 'err');
+  $('export-save').disabled = $('root-use').disabled = true;
+  try {
+    state.settings = await writeJson('/api/settings/export', 'PUT', { path });
+    renderExportSettings();
+    setDialogMsg('数据集导出目录已保存', 'ok');
+  } catch (error) {
+    setDialogMsg('保存失败：' + error.message, 'err');
+  } finally {
+    $('export-save').disabled = $('root-use').disabled = false;
+  }
+}
+
 function renderEntries(data) {
   const ul = $('root-entries');
   ul.innerHTML = '';
@@ -612,6 +677,7 @@ async function openRootPicker() {
   const s = state.settings;
   renderRecent(s ? s.recent_roots : []);
   renderAcq(s ? s.acquisition : null);
+  renderExportSettings();
   state.cache = null;
   $('cache-stat').textContent = '尚未扫描';
   $('cache-hint').textContent = '';
@@ -643,6 +709,7 @@ async function switchRoot(path) {
   if (!path) return;
   setDialogMsg('切换中…');
   $('root-use').disabled = true;
+  $('export-save').disabled = true;
   try {
     const r = await fetch('/api/settings/root', {
       method: 'PUT',
@@ -650,6 +717,7 @@ async function switchRoot(path) {
       body: JSON.stringify({
         path,
         sync_acquisition: $('root-sync-acq').checked,
+        sync_export: $('root-sync-export').checked,
       }),
     });
     const body = await r.json().catch(() => ({}));
@@ -662,6 +730,7 @@ async function switchRoot(path) {
     renderRootBar();
     renderRecent(body.recent_roots);
     renderAcq(body.acquisition);
+    renderExportSettings();
     const acq = body.acquisition_applied;
     if (acq && acq.error) setDialogMsg('数据目录已切换，但采集目录未更新: ' + acq.error, 'err');
     closeRootPicker();
@@ -671,7 +740,227 @@ async function switchRoot(path) {
     setDialogMsg('切换失败: ' + e.message, 'err');
   } finally {
     $('root-use').disabled = false;
+    $('export-save').disabled = false;
   }
+}
+
+const batchExport = {
+  root: null,
+  candidates: [],
+  sessions: new Set(),
+  schemes: new Set(),
+  ready: false,
+  loading: false,
+  submitting: false,
+  jobId: null,
+  loadingLog: false,
+};
+
+function exportSchemeOption(scheme, checked, onChange) {
+  const option = document.createElement('label');
+  option.className = 'export-option';
+  const box = document.createElement('input');
+  box.type = 'checkbox';
+  box.checked = checked;
+  box.onchange = () => onChange(box.checked);
+  const content = document.createElement('span');
+  const name = document.createElement('strong');
+  name.textContent = scheme.name;
+  const tags = document.createElement('span');
+  tags.className = 'export-tag';
+  tags.textContent = `${scheme.episode_granularity} · ${scheme.video_codec}`;
+  const description = document.createElement('small');
+  description.textContent = scheme.description;
+  content.append(name, tags, description);
+  option.append(box, content);
+  return option;
+}
+
+function batchMessage(text, error = false) {
+  $('batch-message').textContent = text;
+  $('batch-message').classList.toggle('err', error);
+}
+
+function visibleBatchCandidates() {
+  const task = $('batch-task').value;
+  return batchExport.candidates.filter((row) => !task || row.task_id === task);
+}
+
+function updateBatchControls() {
+  const selected = batchExport.candidates.filter((row) => batchExport.sessions.has(row.name));
+  const frames = selected.reduce((count, row) => count + (row.n_samples || 0), 0);
+  $('batch-summary').textContent = `已选 ${selected.length} 个会话 · ${frames} 帧`;
+  const root = $('batch-out-root').value.trim();
+  const name = $('batch-name').value.trim();
+  $('batch-preview').textContent = root && name ? `输出位置：${joinExportPath(root, name)}` : '请填写导出根目录和批次名';
+  const busy = batchExport.loading || batchExport.submitting ||
+    datacollectionJobs?.get(batchExport.jobId)?.status === 'running';
+  $('batch-options').disabled = busy;
+  $('batch-start').disabled = busy || !batchExport.ready || !selected.length ||
+    !batchExport.schemes.size || !root || !name;
+}
+
+function renderBatchCandidates() {
+  const list = $('batch-candidates');
+  list.replaceChildren();
+  const rows = visibleBatchCandidates();
+  if (!rows.length) {
+    const empty = document.createElement('li');
+    empty.textContent = '没有匹配的会话';
+    list.append(empty);
+  }
+  for (const row of rows) {
+    const item = document.createElement('li');
+    const label = document.createElement('label');
+    label.className = 'export-option';
+    item.classList.toggle('ineligible', !row.eligible);
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.disabled = !row.eligible;
+    box.checked = batchExport.sessions.has(row.name);
+    box.onchange = () => {
+      if (box.checked) batchExport.sessions.add(row.name);
+      else batchExport.sessions.delete(row.name);
+      updateBatchControls();
+    };
+    const content = document.createElement('span');
+    const name = document.createElement('strong');
+    name.textContent = row.name;
+    const status = document.createElement('span');
+    status.className = 'export-tag';
+    const methods = row.acceptance_methods || [];
+    status.textContent = row.eligible
+      ? [methods.includes('acceptance') && '常规通过', methods.includes('human_review') && '人工审核通过'].filter(Boolean).join(' / ')
+      : `不可导出：${row.reason || '未通过审核'}`;
+    const metrics = document.createElement('small');
+    metrics.textContent = `${row.task_instruction || '无任务指令'} · ${row.n_samples ?? '—'} 帧 · ${row.subtask_count ?? '—'} 个子任务 · ${row.warnings_count ?? '—'} 条警告`;
+    content.append(name, status, metrics);
+    label.append(box, content);
+    item.append(label);
+    list.append(item);
+  }
+  updateBatchControls();
+}
+
+async function loadBatchExport() {
+  if (batchExport.loading) return;
+  batchExport.loading = true;
+  batchMessage('正在读取会话与导出方案…');
+  updateBatchControls();
+  try {
+    const [data, { schemes }] = await Promise.all([
+      api('/api/export/candidates'), api('/api/export/schemes'),
+    ]);
+    const root = state.settings?.root;
+    const fresh = !batchExport.ready || batchExport.root !== root;
+    const before = new Set(batchExport.candidates.filter((row) => row.eligible).map((row) => row.name));
+    batchExport.root = root;
+    batchExport.candidates = data.candidates;
+    batchExport.sessions = new Set(data.candidates.filter((row) => row.eligible &&
+      (fresh || !before.has(row.name) || batchExport.sessions.has(row.name))).map((row) => row.name));
+    if (fresh) batchExport.schemes = new Set(['lerobot_task']);
+    batchExport.schemes = new Set(schemes.map((scheme) => scheme.id).filter((id) => batchExport.schemes.has(id)));
+    const task = $('batch-task');
+    const previousTask = fresh ? '' : task.value;
+    const tasks = [...new Set(data.candidates.map((row) => row.task_id).filter(Boolean))].sort();
+    task.replaceChildren(new Option('全部', ''), ...tasks.map((id) => new Option(id, id)));
+    task.value = tasks.includes(previousTask) ? previousTask : '';
+    $('batch-schemes').replaceChildren(...schemes.map((scheme) => exportSchemeOption(
+      scheme, batchExport.schemes.has(scheme.id), (checked) => {
+        if (checked) batchExport.schemes.add(scheme.id);
+        else batchExport.schemes.delete(scheme.id);
+        updateBatchControls();
+      },
+    )));
+    if (fresh || !$('batch-out-root').value.trim() || $('batch-out-root').value === batchExport.defaultRoot)
+      $('batch-out-root').value = data.effective_export_root;
+    if (fresh || !$('batch-name').value.trim() || $('batch-name').value === batchExport.defaultName)
+      $('batch-name').value = data.batch_name;
+    batchExport.defaultRoot = data.effective_export_root;
+    batchExport.defaultName = data.batch_name;
+    batchExport.ready = true;
+    renderBatchCandidates();
+    batchMessage('');
+  } catch (error) {
+    batchExport.ready = false;
+    batchMessage('读取失败：' + error.message, true);
+  } finally {
+    batchExport.loading = false;
+    updateBatchControls();
+  }
+}
+
+function openBatchExport() {
+  $('app').inert = true;
+  $('batch-export-dialog').hidden = false;
+  $('batch-close').focus();
+  const entry = datacollectionJobs?.get(batchExport.jobId);
+  if (entry) renderBatchJob(entry);
+  if (entry?.status !== 'running' && !batchExport.submitting) loadBatchExport();
+}
+
+function closeBatchExport() {
+  $('batch-export-dialog').hidden = true;
+  $('app').inert = false;
+  $('btn-batch-export').focus();
+}
+
+async function startBatchExport() {
+  if ($('batch-start').disabled) return;
+  batchExport.submitting = true;
+  updateBatchControls();
+  batchMessage('正在提交…');
+  try {
+    const job = await writeJson('/api/export/batch', 'POST', {
+      sessions: [...batchExport.sessions],
+      schemes: [...batchExport.schemes],
+      out_root: $('batch-out-root').value.trim(),
+      batch_name: $('batch-name').value.trim(),
+    });
+    batchExport.jobId = job.id;
+    $('batch-log').textContent = '';
+    datacollectionJobs.start(job, { kind: 'dataset-batch-export', label: '批量导出' });
+    batchMessage('');
+  } catch (error) {
+    batchMessage('提交失败：' + error.message, true);
+  } finally {
+    batchExport.submitting = false;
+    updateBatchControls();
+  }
+}
+
+async function updateBatchLog(id) {
+  if ($('batch-export-dialog').hidden || !$('batch-log-details').open || batchExport.loadingLog) return;
+  const terminal = datacollectionJobs.get(id)?.terminal;
+  batchExport.loadingLog = true;
+  try {
+    const text = await datacollectionJobs.log(id);
+    if (batchExport.jobId === id) $('batch-log').textContent = text || '暂无日志';
+  } catch (error) {
+    if (batchExport.jobId === id) $('batch-log').textContent = '无法读取任务日志：' + error.message;
+  } finally {
+    batchExport.loadingLog = false;
+    const current = datacollectionJobs.get(batchExport.jobId);
+    if (current && (current.id !== id || current.terminal && !terminal))
+      updateBatchLog(current.id);
+  }
+}
+
+function renderBatchJob(entry) {
+  $('batch-progress').hidden = false;
+  const progress = entry.status === 'done' ? 100 : entry.progress;
+  const detail = entry.status === 'done' ? '导出成功' : entry.terminal ? `导出失败：${entry.error || '未知错误'}`
+    : entry.cancelRequested ? '正在取消…' : entry.stage || '运行中';
+  $('batch-status').textContent = [detail, progress == null ? '' : `${progress}%`, entry.cancelError].filter(Boolean).join(' · ');
+  if (progress == null) $('batch-progress-bar').removeAttribute('value');
+  else $('batch-progress-bar').value = progress;
+  $('batch-progress-bar').hidden = entry.status === 'error' && progress == null;
+  $('batch-cancel').disabled = entry.terminal || entry.cancelRequested;
+  const out = entry.status === 'done' && entry.out;
+  $('batch-result').textContent = out ? `输出目录：${out}` : '';
+  $('batch-reveal').hidden = !out;
+  updateBatchControls();
+  updateBatchLog(entry.id);
 }
 
 async function saveAcqDir() {
@@ -709,6 +998,37 @@ function setAcqMsg(text, kind) {
   const el = $('acq-msg');
   el.textContent = text || '';
   el.className = 'dialog-msg' + (kind ? ' ' + kind : '');
+}
+
+function renderAcqAudit(audit) {
+  const container = $('acq-audit');
+  container.hidden = !audit;
+  if (!audit) {
+    container.replaceChildren();
+    delete container.dataset.audit;
+    return;
+  }
+  const clean = audit.ok && !audit.warning_count;
+  const text = clean ? '采后审查通过（中间 95% 时间轴完整，无缺失）'
+    : `采后审查${audit.ok ? '通过，但有警告' : '未通过，数据已保留'}（` +
+      `${audit.error_count} 项错误，${audit.warning_count} 项警告）`;
+  const kind = clean ? 'ok' : audit.ok ? 'warn' : 'err';
+  const key = JSON.stringify([audit.checked_at, audit.ok, audit.issues]);
+  if (container.dataset.audit !== key) {
+    container.dataset.audit = key;
+    const banner = document.createElement('div');
+    banner.className = `capture-audit-banner ${kind}`;
+    banner.textContent = text;
+    container.replaceChildren(banner);
+    const renderIssue = window.datacollection?.renderDiagnosticItem;
+    if (renderIssue && audit.issues?.length) {
+      const list = document.createElement('div');
+      list.className = 'diag-list';
+      list.append(...audit.issues.map((issue) => renderIssue(issue)));
+      container.append(list);
+    }
+  }
+  if (!clean) setAcqMsg(text, kind);
 }
 
 async function acqJson(path, opts) {
@@ -1275,7 +1595,9 @@ async function pollAcq() {
           setAcqMsg(`录制异常结束：${last.error || '退出码 ' + last.exit_code}`, 'err');
         }
       }
+      renderAcqAudit(last?.audit);
     } else {
+      renderAcqAudit(st.audit);
       state.acqWasRecording = true;
       // small amounts in MB — "已写 0 GB" while 30 MB is on disk reads as broken
       const written =
@@ -1407,17 +1729,19 @@ function clearFrameCache() {
   hidePreloadNotice(state.sessionPreload);
   state.frameController.abort();
   state.frameController = new AbortController();
-  setAlignmentPreview(null);
-  for (const cam of Object.keys(state.frameCache)) {
-    const c = state.frameCache[cam];
-    if (!c) continue;
-    for (const im of c.values()) {
-      if (im && im._url) URL.revokeObjectURL(im._url);
+  setAlignmentPreview(null, false);
+  for (const root of [state.frameCache, state.previewFrameCache]) {
+    for (const cache of Object.values(root)) {
+      for (const im of cache.values()) URL.revokeObjectURL(im._url);
     }
   }
+  for (const cam of Object.keys(state.loadingTimer)) clearFrameLoading(cam);
   state.frameCache = {};
+  state.previewFrameCache = {};
   state.crit = {};
   state.lastDraw = {};
+  state.hasDrawnImage = {};
+  state.loadingBadge = {};
 }
 
 function cameraLabel(camera) {
@@ -1442,6 +1766,7 @@ function applyCameraVisibility() {
     const visible = isCameraVisible(camera);
     const canvas = $(`cam-${CAMERA_SLOTS[camera]}`);
     if (canvas) {
+      const revealed = visible && canvas.hidden;
       // A 720p backing store is used for every stream. Non-16:9 sources are
       // letterboxed by drawPreviewFrame rather than cropped or distorted.
       // Reassigning width clears the bitmap, so never resize an already-valid
@@ -1450,9 +1775,19 @@ function applyCameraVisibility() {
         canvas.width = PREVIEW_WIDTH;
         canvas.height = PREVIEW_HEIGHT;
         state.lastDraw[camera] = -1;
+        state.hasDrawnImage[camera] = false;
+        state.loadingBadge[camera] = false;
       }
       canvas.hidden = !visible;
       canvas.setAttribute('aria-label', cameraLabel(camera));
+      if (revealed && state.alignmentPreview?.streams?.[camera]) {
+        prewarmAlignmentPreview(state.alignmentPreview, state.row, [camera]);
+      }
+    }
+    if (!visible) {
+      delete state.previewWarm[camera];
+      delete state.previewPending[camera];
+      clearFrameLoading(camera);
     }
     if (visible) visibleCount++;
   }
@@ -1470,6 +1805,7 @@ function setCameraVisibility(camera, visible) {
     const pending = state.crit[camera];
     if (pending?.inFlight) pending.refresh = true;
     ensureRowCached(state.row);
+    startRenderLoop();
   }
 }
 
@@ -1667,9 +2003,12 @@ function renderGlobalJob(entry) {
   const job = entry && !entry.terminal ? entry : active[0];
   el.hidden = false;
   el.className = 'pipe-badge global-job busy';
-  el.textContent = `任务 ${job.label}…`;
+  el.textContent = job.kind === 'dataset-batch-export'
+    ? [job.label, job.stage, job.progress == null ? '' : `${job.progress}%`].filter(Boolean).join(' · ')
+    : `任务 ${job.label}…`;
   el.title = `${job.session || ''} ${job.label}${job.cancelRequested ? '（取消中）' : ''}`;
   el.onclick = () => {
+    if (job.kind === 'dataset-batch-export') return openBatchExport();
     if (job.session && job.session !== state.session) {
       // The job belongs to another session: switch there first, then open the
       // matching workspace so its cancel/result stays reachable.
@@ -1686,6 +2025,7 @@ function onJobChanged(payload) {
   const entry = payload && payload.entry;
   if (!entry) return;
   renderGlobalJob(entry);
+  if (entry.id === batchExport.jobId) renderBatchJob(entry);
   if (entry.id !== state.pipelineJob) {
     if (entry.terminal) {
       if (['video', 'dataset-generate'].includes(entry.kind)) {
@@ -2033,48 +2373,57 @@ function updateMotionPointer(event, seek = false) {
 // Keep recent decoded previews per camera so playback and repeated seeks
 // can draw from memory.
 
-function frameCache(cam) {
-  const preview = state.alignmentPreview;
-  const root = preview?.streams?.[cam] ? state.previewFrameCache : state.frameCache;
-  let c = root[cam];
-  if (!c) {
-    c = new Map();
-    root[cam] = c;
+function getCachedFrame(cam, row) {
+  const samples = state.alignmentPreview?.streams?.[cam];
+  if (!samples) return state.frameCache[cam]?.get(row);
+  const sample = samples[row];
+  const cache = state.previewFrameCache[cam];
+  const frame = cache?.get(sample);
+  if (frame) {
+    cache.delete(sample);
+    cache.set(sample, frame);
   }
-  return c;
+  return frame;
 }
 
-function setAlignmentPreview(plan) {
-  if (state.alignmentPreview === plan) return;
-  for (const cache of Object.values(state.previewFrameCache)) {
-    for (const im of cache.values()) {
-      if (im?._url) URL.revokeObjectURL(im._url);
-    }
-  }
+function hasCachedFrame(cam, row) {
+  return Boolean(getCachedFrame(cam, row));
+}
+
+function setAlignmentPreview(plan, refresh = true) {
+  const previous = state.alignmentPreview;
+  state.previewController.abort();
+  state.previewController = new AbortController();
+  state.previewWarmSeq++;
+  state.previewWarm = {};
+  state.previewPending = {};
   state.alignmentPreview = plan || null;
+  for (const cam of new Set([...Object.keys(previous?.streams || {}), ...Object.keys(plan?.streams || {})])) {
+    delete state.lastDraw[cam];
+    clearFrameLoading(cam);
+  }
+  if (previous === state.alignmentPreview && !plan) return;
   state.motionHoverIndex = -1;
   state.motionHoverArm = null;
   hideMotionTooltip();
   scheduleMotionDraw();
-  state.previewFrameCache = {};
-  state.crit = {};
-  state.lastDraw = {};
-  if (
-    plan &&
-    plan.session === state.session &&
-    state.nRows &&
-    (state.row < plan.startRow || state.row > plan.endRow)
-  ) {
-    showRow(plan.startRow);
-  } else if (state.session && state.nRows) {
-    ensureRowCached(state.row);
-    startRenderLoop();
-    scheduleRowStatus(state.row);
+  if (!refresh || !state.session || !state.nRows) return;
+  if (plan?.session === state.session) {
+    const outside = state.row < plan.startRow || state.row > plan.endRow;
+    prewarmAlignmentPreview(plan, outside ? plan.startRow : state.row);
+    if (outside) {
+      showRow(plan.startRow);
+      return;
+    }
   }
+  ensureRowCached(state.row);
+  startRenderLoop();
+  scheduleRowStatus(state.row);
 }
 
 window.datacollection ||= {};
 window.datacollection.setAlignmentPreview = setAlignmentPreview;
+window.datacollection.exportSchemeOption = exportSchemeOption;
 
 // ------------------------------------------------------------------ pipeline
 // Preview video export and session metadata.
@@ -2338,6 +2687,62 @@ function drawPreviewStatus(canvas, message) {
   ctx.fillText(message, canvas.width / 2, canvas.height / 2);
 }
 
+function drawLoadingBadge(canvas, message) {
+  const ctx = canvas.getContext('2d');
+  const size = Math.max(16, Math.round(canvas.height * 0.032));
+  ctx.save();
+  ctx.font = `${size}px "Microsoft YaHei", sans-serif`;
+  const width = ctx.measureText(message).width + 24;
+  const left = canvas.width - width - 12;
+  ctx.beginPath();
+  ctx.roundRect(left, 12, width, size + 16, 8);
+  ctx.fillStyle = 'rgba(17, 17, 17, 0.72)';
+  ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(message, left + 12, 20 + size / 2);
+  ctx.restore();
+}
+
+function clearFrameLoading(cam) {
+  clearTimeout(state.loadingTimer[cam]);
+  delete state.loadingTimer[cam];
+  delete state.loadingSince[cam];
+  delete state.loadingTarget[cam];
+}
+
+function showPreviewStatus(cam, canvas, status) {
+  clearFrameLoading(cam);
+  if (state.lastDraw[cam] !== status) drawPreviewStatus(canvas, status);
+  state.lastDraw[cam] = status;
+  state.hasDrawnImage[cam] = false;
+  state.loadingBadge[cam] = false;
+}
+
+function showPreviewLoading(cam, canvas, sample) {
+  if (!state.hasDrawnImage[cam]) {
+    showPreviewStatus(cam, canvas, '正在加载当前帧');
+    return;
+  }
+  if (state.loadingTarget[cam] !== sample) {
+    clearFrameLoading(cam);
+    state.loadingTarget[cam] = sample;
+    state.loadingSince[cam] = performance.now();
+  }
+  if (state.loadingBadge[cam]) return;
+  const remaining = LOADING_BADGE_DELAY - (performance.now() - state.loadingSince[cam]);
+  if (remaining <= 0) {
+    drawLoadingBadge(canvas, '正在加载当前帧…');
+    state.loadingBadge[cam] = true;
+  } else if (state.loadingTimer[cam] === undefined) {
+    state.loadingTimer[cam] = setTimeout(() => {
+      delete state.loadingTimer[cam];
+      startRenderLoop();
+    }, remaining);
+  }
+}
+
 function startRenderLoop() {
   if (state.rafId || document.hidden) return;
   const tick = () => {
@@ -2349,45 +2754,39 @@ function startRenderLoop() {
       if (!isCameraVisible(cam)) continue;
       const cv = $(`cam-${CAMERA_SLOTS[cam]}`);
       if (!cv) continue;
-      const cache = frameCache(cam);
-      let r = state.row;
+      let row = state.row;
+      let frame = getCachedFrame(cam, row);
+      let drawKey;
       const previewRows = state.alignmentPreview?.streams?.[cam];
       if (previewRows) {
-        const sample = previewRows[r];
-        const frame = cache.get(r);
+        const sample = previewRows[row];
         const status = sample === undefined ? '超出预览范围' :
           sample === null ? '此处缺少匹配帧' :
-          !frame?.complete ? '正在加载当前帧' :
-          !frame.naturalWidth ? '当前帧加载失败' : '';
+          frame?.complete && !frame.naturalWidth ? '当前帧加载失败' : '';
         if (status) {
-          if (state.lastDraw[cam] !== status) drawPreviewStatus(cv, status);
-          state.lastDraw[cam] = status;
-          if (!sample || !frame || frame.complete) continue;
+          showPreviewStatus(cam, cv, status);
+          continue;
         }
+        if (!frame?.complete) {
+          showPreviewLoading(cam, cv, sample);
+          continue;
+        }
+        drawKey = `sample:${sample}`;
       } else {
-        if (!cache.size) continue;
-        const earliest = Math.max(0, r - PLAYBACK_BUFFER);
-        while (r >= earliest && !cache.has(r)) r--;
-        if (r < earliest) continue;
-      }
-      const im = cache.get(r);
-      if (!(im.complete && im.naturalWidth > 0)) {
-        if (!im._renderLoadRegistered) {
-          im._renderLoadRegistered = true;
-          im.addEventListener(
-            'load',
-            () => {
-              state.lastDraw[cam] = -1;
-              startRenderLoop();
-            },
-            { once: true },
-          );
+        if (!state.frameCache[cam]?.size) continue;
+        const earliest = Math.max(0, row - PLAYBACK_BUFFER);
+        while (!frame && row > earliest) {
+          frame = getCachedFrame(cam, --row);
         }
-        continue;
+        if (!(frame?.complete && frame.naturalWidth)) continue;
+        drawKey = row;
       }
-      if (state.lastDraw[cam] === r) continue;
-      drawPreviewFrame(cv, im);
-      state.lastDraw[cam] = r;
+      clearFrameLoading(cam);
+      if (state.lastDraw[cam] === drawKey && !state.loadingBadge[cam]) continue;
+      drawPreviewFrame(cv, frame);
+      state.hasDrawnImage[cam] = true;
+      state.loadingBadge[cam] = false;
+      state.lastDraw[cam] = drawKey;
     }
     if (state.playing) startRenderLoop();
   };
@@ -2472,13 +2871,29 @@ function hidePreloadNotice(preload) {
 // Uses /frames/batch-bin (raw JPEGs) -> Blob -> object URL -> Image. The
 // ArrayBuffer arrives without base64/JSON, so a preload step costs ~1ms on
 // the main thread instead of parsing base64 JSON.
-async function fetchChunk(cam, rows, sess) {
-  if (!isCameraVisible(cam)) return 0;
+async function fetchChunk(cam, rows, sess, options = {}) {
+  if (!isCameraVisible(cam) || state.session !== sess) return 0;
   const view = state.frameController;
-  const signal = view.signal;
-  const plan = state.alignmentPreview;
+  const plan = options.plan ?? null;
   const previewRows = plan?.session === sess ? plan.streams?.[cam] : null;
-  const cache = frameCache(cam);
+  const signal = options.signal ?? (previewRows ? state.previewController.signal : view.signal);
+  if (signal.aborted || view.signal.aborted || (plan && (!previewRows || plan !== state.alignmentPreview))) return 0;
+  const root = previewRows ? state.previewFrameCache : state.frameCache;
+  const cache = (root[cam] ??= new Map());
+  const pending = previewRows ? (state.previewPending[cam] ??= new Map()) : null;
+  const request = { priority: Boolean(options.priority) };
+  const samples = new Set();
+  rows = rows.filter((row) => {
+    if (!previewRows) return !cache.has(row);
+    const sample = previewRows[row];
+    const existing = pending.get(sample);
+    if (sample == null || cache.has(sample) || samples.has(sample) ||
+        (existing && (!request.priority || existing.priority))) return false;
+    samples.add(sample);
+    pending.set(sample, request);
+    return true;
+  });
+  if (!rows.length) return 0;
   const maxWidth = PREVIEW_WIDTH;
   const url = previewRows
     ? `/api/v1/sessions/${encodeURIComponent(sess)}/alignment/preview/batch-bin`
@@ -2486,13 +2901,10 @@ async function fetchChunk(cam, rows, sess) {
   const payload = previewRows
     ? {
         stream_id: cam,
-        frames: rows
-          .filter((row) => previewRows[row])
-          .map((row) => ({ row, sample_id: previewRows[row] })),
+        frames: rows.map((row) => ({ row, sample_id: previewRows[row] })),
         max_width: maxWidth,
       }
     : { cam, rows, max_width: maxWidth };
-  if (previewRows && !payload.frames.length) return 0;
   try {
     const r = await fetch(url, {
       method: 'POST',
@@ -2505,10 +2917,12 @@ async function fetchChunk(cam, rows, sess) {
     // Drop responses from an old session, a hidden camera or an obsolete draft.
     if (
       signal.aborted ||
+      view.signal.aborted ||
       view !== state.frameController ||
       state.session !== sess ||
       !isCameraVisible(cam) ||
-      (previewRows && plan !== state.alignmentPreview)
+      (previewRows && plan !== state.alignmentPreview) ||
+      (options.active && !options.active())
     )
       return 0;
     if (buf.byteLength < 4) return 0;
@@ -2530,14 +2944,17 @@ async function fetchChunk(cam, rows, sess) {
     if (off !== buf.byteLength) return 0;
     let added = 0;
     for (const [row, bytes] of frames) {
-      if (cache.has(row)) continue;
+      const key = previewRows ? previewRows[row] : row;
+      if (cache.has(key)) continue;
       const url = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
       const im = new Image();
       im._url = url; // revoked on eviction
+      im.addEventListener('load', startRenderLoop, { once: true });
+      im.addEventListener('error', startRenderLoop, { once: true });
+      cache.set(key, im);
       im.src = url;
-      cache.set(row, im);
       startRenderLoop(); // wake an idle renderer when a network frame arrives
-      if (cache.size > FRAME_CACHE_LIMIT) {
+      if (cache.size > (previewRows ? PREVIEW_CACHE_LIMIT : FRAME_CACHE_LIMIT)) {
         const oldest = cache.keys().next().value;
         URL.revokeObjectURL(cache.get(oldest)._url);
         cache.delete(oldest);
@@ -2547,6 +2964,53 @@ async function fetchChunk(cam, rows, sess) {
     return added;
   } catch {
     return 0;
+  } finally {
+    for (const sample of samples) {
+      if (pending.get(sample) === request) pending.delete(sample);
+    }
+  }
+}
+
+function prewarmAlignmentPreview(plan, center = state.row, cameras = Object.keys(plan.streams)) {
+  const { signal } = state.previewController;
+  const sequence = state.previewWarmSeq;
+  center = Math.max(plan.startRow, Math.min(plan.endRow, center));
+  const rows = [center];
+  for (let gap = 1; center + gap <= plan.endRow || center - gap >= plan.startRow; gap++) {
+    if (center + gap <= plan.endRow) rows.push(center + gap);
+    if (center - gap >= plan.startRow) rows.push(center - gap);
+  }
+  for (const cam of cameras) {
+    if (!isCameraVisible(cam) || state.previewWarm[cam]) continue;
+    const task = {};
+    state.previewWarm[cam] = task;
+    const active = () => !signal.aborted && sequence === state.previewWarmSeq &&
+      state.previewWarm[cam] === task && plan === state.alignmentPreview &&
+      state.session === plan.session && isCameraVisible(cam);
+    const warm = async () => {
+      try {
+        if (!active()) return;
+        await fetchChunk(cam, [center], plan.session, { plan, signal, active, priority: true });
+        const seen = new Set([plan.streams[cam][center]]);
+        let offset = 1;
+        let limit = 16;
+        while (active() && offset < rows.length) {
+          const batch = [];
+          while (offset < rows.length && batch.length < limit) {
+            const row = rows[offset++];
+            const sample = plan.streams[cam][row];
+            if (sample == null || seen.has(sample)) continue;
+            seen.add(sample);
+            if (!hasCachedFrame(cam, row) && !state.previewPending[cam]?.has(sample)) batch.push(row);
+          }
+          if (batch.length) await fetchChunk(cam, batch, plan.session, { plan, signal, active });
+          limit = 24;
+        }
+      } finally {
+        if (state.previewWarm[cam] === task) delete state.previewWarm[cam];
+      }
+    };
+    void warm();
   }
 }
 
@@ -2554,6 +3018,24 @@ async function fetchChunk(cam, rows, sess) {
 // A paused seek requests the exact missing row. During playback, keep a
 // small buffer ahead. Coalesce rapid seeks to the latest requested row.
 function criticalFetch(cam, row) {
+  const plan = state.alignmentPreview;
+  const samples = plan?.streams?.[cam];
+  if (samples) {
+    const sample = samples[row];
+    if (sample == null || state.previewPending[cam]?.get(sample)?.priority) return;
+    const { signal } = state.previewController;
+    const sess = state.session;
+    void fetchChunk(cam, [row], sess, { plan, signal, priority: true }).then((added) => {
+      if ((!added && !state.playing) || signal.aborted || state.row !== row) return;
+      const neighbors = [];
+      for (let neighbor = Math.max(plan.startRow, row - 4);
+        neighbor <= Math.min(plan.endRow, row + (state.playing ? PLAYBACK_BUFFER : 4)); neighbor++) {
+        if (neighbor !== row) neighbors.push(neighbor);
+      }
+      void fetchChunk(cam, neighbors, sess, { plan, signal });
+    });
+    return;
+  }
   const c = state.crit[cam] || { inFlight: false, target: -1, failStreak: 0 };
   state.crit[cam] = c;
   c.target = row; // latest requested row wins (seek both ways)
@@ -2568,23 +3050,26 @@ async function runCritical(cam, c) {
   const row = c.target;
   let added = 0;
   try {
-    if (isCameraVisible(cam) && !frameCache(cam).has(row)) {
+    if (isCameraVisible(cam) && !hasCachedFrame(cam, row)) {
       added += await fetchChunk(cam, [row], sess);
     }
-    if (isCameraVisible(cam) && view === state.frameController && state.playing) {
+    if (isCameraVisible(cam) && view === state.frameController &&
+        !state.alignmentPreview?.streams?.[cam] && (state.playing || c.target === row)) {
       const rows = [];
-      const target = state.row;
-      const preview = state.alignmentPreview?.streams?.[cam] ? state.alignmentPreview : null;
-      const end = preview?.endRow ?? state.nRows - 1;
-      for (let r = target; r <= Math.min(end, target + PLAYBACK_BUFFER); r++) {
-        if (!frameCache(cam).has(r)) rows.push(r);
+      const target = state.playing ? state.row : row;
+      const start = state.playing ? target : Math.max(0, target - 4);
+      const end = Math.min(state.nRows - 1, target + (state.playing ? PLAYBACK_BUFFER : 12));
+      for (let neighbor = start; neighbor <= end; neighbor++) {
+        if ((state.playing || neighbor !== row) && !hasCachedFrame(cam, neighbor)) rows.push(neighbor);
       }
-      if (rows.length) added += await fetchChunk(cam, rows, sess);
+      if (rows.length && state.playing) added += await fetchChunk(cam, rows, sess);
+      else if (rows.length) void fetchChunk(cam, rows, sess);
     }
   } catch {
     /* preview is best-effort */
   } finally {
     c.inFlight = false;
+    if (view !== state.frameController || c !== state.crit[cam]) return;
     if (added > 0) c.failStreak = 0;
     else c.failStreak += 1;
     const refresh = c.refresh === true;
@@ -2595,7 +3080,7 @@ async function runCritical(cam, c) {
       c.failStreak < 8 &&
       c.target === state.row &&
       c.target !== row &&
-      !frameCache(cam).has(c.target);
+      !hasCachedFrame(cam, c.target);
     if (refresh || need) criticalFetch(cam, c.target);
   }
 }
@@ -2604,10 +3089,10 @@ function ensureRowCached(row) {
   if (!state.session || !state.nRows) return;
   for (const cam of CAMERAS) {
     if (!isCameraVisible(cam)) continue;
-    const cache = frameCache(cam);
     const preview = state.alignmentPreview?.streams?.[cam] ? state.alignmentPreview : null;
     const ahead = Math.min(preview?.endRow ?? state.nRows - 1, row + PLAYBACK_REFILL);
-    if (!cache.has(row) || (state.playing && !cache.has(ahead))) {
+    if ((!preview || preview.streams[cam][row] != null) &&
+        (!hasCachedFrame(cam, row) || (state.playing && !hasCachedFrame(cam, ahead)))) {
       criticalFetch(cam, row);
     }
   }
@@ -2902,6 +3387,13 @@ $('btn-video').onclick = startPreviewVideo;
 $('btn-meta').onclick = openMetaForm;
 // data-root picker
 $('btn-root').onclick = openRootPicker;
+$('export-save').onclick = saveExportDir;
+$('export-use-browse').onclick = () => {
+  if (state.browse?.path) $('export-dir-input').value = state.browse.path;
+};
+$('export-use-default').onclick = () => {
+  if (state.settings?.root) $('export-dir-input').value = joinExportPath(state.settings.root, '_exports');
+};
 $('root-close').onclick = closeRootPicker;
 $('root-use').onclick = () => switchRoot(state.browseTarget || $('root-path-input').value.trim());
 $('root-go').onclick = () => browseTo($('root-path-input').value.trim());
@@ -2924,6 +3416,50 @@ $('acq-use-root').onclick = () => {
 $('root-dialog').onclick = (e) => {
   // click the backdrop closes
   if (e.target === $('root-dialog')) closeRootPicker();
+};
+$('btn-batch-export').onclick = openBatchExport;
+$('batch-close').onclick = closeBatchExport;
+$('batch-export-dialog').onclick = (event) => {
+  if (event.target === $('batch-export-dialog')) closeBatchExport();
+};
+$('batch-task').onchange = renderBatchCandidates;
+$('batch-select-all').onclick = () => {
+  for (const row of visibleBatchCandidates()) {
+    if (row.eligible) batchExport.sessions.add(row.name);
+  }
+  renderBatchCandidates();
+};
+$('batch-clear').onclick = () => {
+  batchExport.sessions.clear();
+  renderBatchCandidates();
+};
+$('batch-refresh').onclick = loadBatchExport;
+$('batch-use-settings').onclick = () => {
+  $('batch-out-root').value = batchExport.defaultRoot || '';
+  updateBatchControls();
+};
+$('batch-out-root').oninput = $('batch-name').oninput = updateBatchControls;
+$('batch-start').onclick = startBatchExport;
+$('batch-log-details').ontoggle = () => {
+  if (batchExport.jobId) updateBatchLog(batchExport.jobId);
+};
+$('batch-cancel').onclick = async () => {
+  $('batch-cancel').disabled = true;
+  try {
+    await datacollectionJobs.cancel(batchExport.jobId);
+  } catch (error) {
+    batchMessage(error.message, true);
+  }
+};
+$('batch-reveal').onclick = async () => {
+  const path = datacollectionJobs.get(batchExport.jobId)?.out;
+  if (!path) return;
+  try {
+    await writeJson('/api/fs/reveal', 'POST', { path });
+    batchMessage('');
+  } catch (error) {
+    batchMessage('打开失败：' + error.message, true);
+  }
 };
 // acquisition panel
 $('btn-acq').onclick = openAcqDialog;
@@ -3031,7 +3567,89 @@ window.addEventListener('resize', () => {
   drawMotion();
   drawTimeRuler();
 });
+
+function setupWorkspacePanels() {
+  const key = 'datacollection.panelLayout.v1';
+  const main = $('main');
+  const transport = $('transport');
+  const shortcut = $('btn-annot-layout');
+  const panels = Array.from(main.querySelectorAll('.workspace-panel'), (panel) => ({
+    panel,
+    name: panel.dataset.panel,
+    head: panel.querySelector('.panel-head'),
+    body: panel.querySelector('.panel-body'),
+    toggle: panel.querySelector('.panel-toggle'),
+    pin: panel.querySelector('.panel-pin'),
+  }));
+  let stored;
+  try { stored = JSON.parse(localStorage.getItem(key)); } catch {}
+  const layout = Object.fromEntries(panels.map(({name}) => [name, {
+    collapsed: stored?.[name]?.collapsed === true,
+    pinned: stored?.[name]?.pinned === true,
+  }]));
+
+  const updateOffsets = () => {
+    const pinned = panels.filter(({name}) => layout[name].pinned);
+    const expanded = pinned.filter(({name}) => !layout[name].collapsed);
+    const headerHeight = pinned.reduce((total, {head}) => total + head.offsetHeight, 0);
+    const freeHeight = main.clientHeight - transport.offsetHeight - headerHeight - 96;
+    const bodyLimit = Math.max(0, Math.floor(freeHeight / Math.max(1, expanded.length)));
+    let top = 0;
+    for (const {panel, name} of panels) {
+      const isPinned = layout[name].pinned;
+      panel.style.setProperty('--pin-top', `${isPinned ? top : 0}px`);
+      panel.style.setProperty('--pin-body-limit', `${bodyLimit}px`);
+      if (isPinned) top += panel.offsetHeight;
+    }
+  };
+  const isAnnotationLayout = () => panels.every(({name}) =>
+    layout[name].pinned === (name === 'video') && layout[name].collapsed === (name === 'robot'));
+  const renderLayout = () => {
+    for (const {panel, name, body, toggle, pin} of panels) {
+      const {collapsed, pinned} = layout[name];
+      panel.classList.toggle('is-collapsed', collapsed);
+      panel.classList.toggle('is-pinned', pinned);
+      body.hidden = collapsed;
+      toggle.textContent = collapsed ? '▸' : '▾';
+      toggle.setAttribute('aria-expanded', !collapsed);
+      pin.setAttribute('aria-pressed', pinned);
+    }
+    shortcut.setAttribute('aria-pressed', isAnnotationLayout());
+    updateOffsets();
+    if (!layout.robot.collapsed) scheduleMotionDraw();
+  };
+  const saveLayout = () => {
+    renderLayout();
+    try { localStorage.setItem(key, JSON.stringify(layout)); } catch {}
+  };
+  for (const {name, toggle, pin} of panels) {
+    toggle.onclick = () => {
+      layout[name].collapsed = !layout[name].collapsed;
+      saveLayout();
+    };
+    pin.onclick = () => {
+      layout[name].pinned = !layout[name].pinned;
+      saveLayout();
+    };
+  }
+  shortcut.onclick = () => {
+    const activate = !isAnnotationLayout();
+    for (const {name} of panels)
+      layout[name] = {collapsed: activate && name === 'robot', pinned: activate && name === 'video'};
+    saveLayout();
+  };
+  const observer = new ResizeObserver(updateOffsets);
+  for (const target of [main, transport, ...panels.map(({panel}) => panel)]) observer.observe(target);
+  renderLayout();
+}
+
+setupWorkspacePanels();
+
 document.addEventListener('keydown', (e) => {
+  if (!$('batch-export-dialog').hidden) {
+    if (e.key === 'Escape') closeBatchExport();
+    return;
+  }
   if (e.key === 'Escape') {
     if (!$('acq-dialog').hidden) {
       closeAcqDialog();

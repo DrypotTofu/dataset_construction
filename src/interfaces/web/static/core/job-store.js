@@ -50,6 +50,9 @@
         terminal: job.status === 'done' || job.status === 'error',
         startedAt: startedAt || Date.now() / 1000,
         elapsedS: job.elapsed_s || null,
+        stage: job.stage,
+        progress: job.progress,
+        out: job.out ?? null,
         exitCode: job.exit_code ?? null,
         alignment: alignmentResult(job),
         error: job.error ?? null,
@@ -102,6 +105,7 @@
         entry.elapsedS = status.elapsed_s;
         entry.stage = status.stage;
         entry.progress = status.progress;
+        entry.out = status.out ?? entry.out;
         entry.exitCode = status.exit_code;
         entry.alignment = alignmentResult(status);
         entry.error = status.error || null;

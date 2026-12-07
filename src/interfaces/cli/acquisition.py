@@ -20,6 +20,7 @@ from infrastructure.acquisition.registry import create_session
 from infrastructure.acquisition.twincat.ads_compat import ADSUnavailableError
 from infrastructure.config.acquisition import load_config
 from infrastructure.config.service_logging import configure_logging
+from interfaces.cli.session import report_capture_audit
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +42,7 @@ def interrupt_recording(session):
             signal.signal(signum, handler)
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description='datacollection multi-modal acquisition framework')
     parser.add_argument('--config', type=str,
                         default=str(config_path('acquisition/default.yaml')),
@@ -59,6 +60,7 @@ def main():
     if args.name:
         cfg.session_name = args.name
 
+    session = None
     try:
         session = create_session(cfg)
         with interrupt_recording(session):
@@ -82,7 +84,13 @@ def main():
             else:
                 session.wait_until_stopped(args.duration)
     except (ADSUnavailableError, RuntimeError, OSError, ValueError) as exc:
-        raise SystemExit(str(exc)) from None
+        logger.error('%s', exc)
+        if session is not None and (session.session_dir / 'session.json').is_file():
+            print(f'Session stopped. Data saved to: {session.session_dir}', flush=True)
+            return report_capture_audit(session.session_dir) or 1
+        return 1
+    print(f'Session stopped. Data saved to: {session.session_dir}', flush=True)
+    return report_capture_audit(session.session_dir)
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

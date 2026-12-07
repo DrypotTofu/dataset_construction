@@ -51,6 +51,22 @@ class ClockFit:
         return int(self.y_origin) + round(
             self.relative_intercept + self.slope * (t_dev - int(self.x_origin)))
 
+    def predict_ns_array(self, t_dev: np.ndarray) -> np.ndarray:
+        stamps = np.asarray(t_dev, dtype=np.int64)
+        origin = int(self.x_origin)
+        delta = stamps - origin
+        if np.any((stamps < origin) != (delta < 0)):
+            delta = stamps.astype(object) - origin
+        rounded = np.rint(self.relative_intercept + self.slope * delta.astype(np.float64))
+        origin_y = int(self.y_origin)
+        if rounded.size and (not np.isfinite(rounded).all()
+                             or np.any(np.abs(rounded) >= 2**63)
+                             or int(rounded.min()) + origin_y < -(2**63)
+                             or int(rounded.max()) + origin_y >= 2**63):
+            return np.asarray([self.predict_ns(int(t)) for t in stamps.flat],
+                              dtype=np.int64).reshape(stamps.shape)
+        return rounded.astype(np.int64) + origin_y
+
     def is_identity(self, *, atol: float = 1e-9) -> bool:
         offset = (self.y_origin - self.x_origin) + self.relative_intercept
         return abs(self.slope - 1.0) <= atol and abs(offset) <= 1.0
@@ -115,6 +131,23 @@ def nearest_index(timestamps: np.ndarray, t_ns: int) -> tuple[int, int]:
     if left_error <= right_error:
         return left, int(left_error)
     return right, int(right_error)
+
+
+def nearest_indices_batch(timestamps, query_ns, max_gap_ns=None):
+    """Return nearest positions and coverage/gap masks for a vector of queries."""
+    ts, q = np.asarray(timestamps), np.asarray(query_ns)
+    if not ts.size:
+        return np.zeros(q.shape, dtype=np.intp), np.ones(q.shape, bool), np.zeros(q.shape, bool)
+    right = ts.searchsorted(q).clip(0, len(ts) - 1)
+    left = (right - 1).clip(0)
+    outside = (q < ts[0]) | (q > ts[-1])
+    bounded = q.clip(ts[0], ts[-1])
+    dl = bounded.astype(np.uint64) - ts[left].astype(np.uint64)
+    dr = ts[right].astype(np.uint64) - bounded.astype(np.uint64)
+    indices = np.where(dl <= dr, left, right)
+    indices = np.where(q > ts[-1], len(ts) - 1, indices)
+    gap = np.zeros(q.shape, bool) if max_gap_ns is None else np.minimum(dl, dr) > max_gap_ns
+    return indices, outside, gap & ~outside
 
 
 def joint_nearest_indices(

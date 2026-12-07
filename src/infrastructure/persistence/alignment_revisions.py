@@ -1,22 +1,4 @@
-"""Alignment revision store (execution plan sections 6.4, 6.7, 6.9).
-
-Layout::
-
-    <session>/alignment/
-    ├── auto/                         # optional automatic baseline cache
-    ├── adjustments.jsonl             # append-only manual adjustment log
-    ├── revisions/
-    │   ├── v0001/
-    │   │   ├── timeline.csv          # long format, one row per (grid, stream)
-    │   │   ├── grid.csv              # wide grid with robot state (export input)
-    │   │   ├── manifest.json         # provenance of this revision
-    │   │   └── quality.json          # quality report / activation gate
-    │   └── v0002/ ...
-    └── current.json                  # atomic pointer to the active revision
-
-Revision ``0`` means "automatic alignment, no manual adjustment". A session
-without ``current.json`` starts at revision 0.
-"""
+"""Versioned alignment grids, consolidated metadata and the active pointer."""
 from __future__ import annotations
 
 import csv
@@ -24,6 +6,7 @@ import os
 import re
 import shutil
 import tempfile
+from functools import lru_cache
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -33,6 +16,7 @@ from domain.alignment.revision import (
     SUPPORTED_GRID_SEMANTICS, RevisionConflict, RevisionError, RevisionInfo,
     RevisionNotFound,
 )
+from infrastructure.persistence.alignment_meta import metadata_files, read_meta, save_meta
 from infrastructure.persistence.atomic_io import (
     append_jsonl,
     atomic_text_writer,
@@ -66,6 +50,24 @@ def _read_csv(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(fh))
 
 
+@lru_cache(maxsize=4)
+def _grid(path, size, mtime_ns):
+    with path.open(encoding='utf-8-sig', newline='') as fh:
+        reader = csv.reader(fh)
+        fields = next(reader, [])
+        rows = []
+        for values in reader:
+            if not values:
+                continue
+            row = dict(zip(fields, values))
+            if len(values) < len(fields):
+                row.update(dict.fromkeys(fields[len(values):]))
+            elif len(values) > len(fields):
+                row[None] = values[len(fields):]
+            rows.append(row)
+        return rows
+
+
 class RevisionStore:
     """Read/write alignment revisions for one session."""
 
@@ -74,6 +76,7 @@ class RevisionStore:
         self.root = self.session_dir / 'alignment'
         self.revisions_dir = self.root / 'revisions'
         self.current_path = self.root / 'current.json'
+        self.profiles_path = self.root / 'profiles.json'
         self.adjustments_path = self.root / 'adjustments.jsonl'
 
     # -- discovery --------------------------------------------------------
@@ -93,7 +96,7 @@ class RevisionStore:
         out = []
         for path in self.revisions_dir.iterdir():
             num = self.revision_number(path)
-            if num is not None and (path / 'manifest.json').is_file():
+            if num is not None and metadata_files(path)[0].is_file():
                 out.append(num)
         return sorted(out)
 
@@ -113,10 +116,11 @@ class RevisionStore:
 
     def read_info(self, revision: int) -> RevisionInfo:
         path = self.revision_dir(revision)
-        manifest = read_json(path / 'manifest.json')
+        meta = read_meta(path)
+        manifest = meta['manifest']
         if not manifest:
             raise RevisionNotFound(f'revision v{revision:04d} has no manifest')
-        quality = read_json(path / 'quality.json', default={}) or {}
+        quality = meta['quality']
         forced = quality.get('ok') is not True and any(
             event.get('revision') == revision and event.get('forced') is True
             and event.get('event') in ('apply', 'force_activate')
@@ -125,6 +129,15 @@ class RevisionStore:
                             quality=quality,
                             created_at=str(manifest.get('created_at', '')),
                             is_current=(revision == self.current_revision()), forced=forced)
+
+    def revision_profiles(self) -> dict:
+        return read_json(self.profiles_path) or {}
+
+    def _remember_profile(self, digest: str, profile: dict) -> None:
+        profiles = self.revision_profiles()
+        if profiles.get(digest) != profile:
+            profiles[digest] = profile
+            atomic_write_json(self.profiles_path, profiles, compact=True)
 
     def next_revision(self) -> int:
         reserved = (self.revision_number(path) for path in self.revisions_dir.iterdir()
@@ -149,40 +162,41 @@ class RevisionStore:
     # -- writing ----------------------------------------------------------
     def write_revision(self, revision: int, *,
                        grid_rows: list[dict[str, Any]],
-                       timeline_rows: list[dict[str, Any]],
+                       timeline_count: int,
                        manifest: dict[str, Any],
-                       quality: dict[str, Any]) -> RevisionInfo:
-        if not grid_rows or not timeline_rows:
+                       quality: dict[str, Any], lineage: dict, profile: dict, forced: bool = False) -> RevisionInfo:
+        if not grid_rows or not timeline_count:
             raise RevisionError('refusing to write an empty revision')
         path = self.revision_dir(revision)
         if path.exists():
             raise RevisionError(f'revision v{revision:04d} already exists')
         path.parent.mkdir(parents=True, exist_ok=True)
-        timeline_fields = ['timeline_timestamp_ns', 'stream_id',
-                           'source_sample_id', 'source_timestamp_ns',
-                           'auto_timestamp_ns', 'manual_offset_ns',
-                           'aligned_timestamp_ns', 'alignment_error_ms',
-                           'interpolation_method', 'valid', 'quality_flags']
         manifest = dict(manifest)
         manifest.setdefault('created_at', _now())
         if manifest.setdefault('revision', revision) != revision:
             raise RevisionError(f'manifest revision does not match v{revision:04d}')
         manifest.setdefault('reference_timeline_id', 'robot-reference-v1')
         manifest.setdefault('grid_size', len(grid_rows))
-        manifest.setdefault('timeline_rows', len(timeline_rows))
+        manifest.setdefault('timeline_rows', timeline_count)
         with tempfile.TemporaryDirectory(prefix=f'.{path.name}.', dir=path.parent) as temp:
             staged = Path(temp) / 'revision'
             _write_csv_atomic(staged / 'grid.csv', grid_rows)
-            _write_csv_atomic(staged / 'timeline.csv', timeline_rows, timeline_fields)
-            atomic_write_json(staged / 'quality.json', quality)
-            atomic_write_json(staged / 'manifest.json', manifest)
+            save_meta(staged, manifest, quality, lineage, forced=forced)
+            self._remember_profile(manifest['config_hash'], profile)
             os.rename(staged, path)
         return RevisionInfo(revision=revision, path=path, manifest=manifest,
                             quality=quality,
                             created_at=str(manifest['created_at']))
 
     def append_adjustment(self, record: dict[str, Any]) -> Path:
-        return append_jsonl(self.adjustments_path, record)
+        path = append_jsonl(self.adjustments_path, record)
+        if record.get('event') == 'force_activate':
+            meta_path = self.revision_dir(record['revision']) / 'meta.json'
+            meta = read_json(meta_path)
+            if meta:
+                meta['summary']['forced'] = True
+                atomic_write_json(meta_path, meta, compact=True)
+        return path
 
     def adjustments(self) -> list[dict[str, Any]]:
         return read_jsonl(self.adjustments_path)
@@ -194,14 +208,41 @@ class RevisionStore:
     # -- reading ----------------------------------------------------------
     def read_grid(self, revision: int) -> list[dict[str, str]]:
         directory = self.revision_dir(revision) if revision else self.root / 'auto'
-        return _read_csv(directory / 'grid.csv')
+        path = (directory / 'grid.csv').resolve()
+        if not path.is_file():
+            raise RevisionNotFound(f'revision file missing: {path}')
+        stat = path.stat()
+        return [dict(row) if None not in row else {**row, None: row[None].copy()}
+                for row in _grid(path, stat.st_size, stat.st_mtime_ns)]
 
-    def read_timeline_rows(self, revision: int) -> list[dict[str, str]]:
-        return _read_csv(self.revision_dir(revision) / 'timeline.csv')
+    # LEGACY-COMPAT(remove-after-v2): old grids can lack the columns needed to reconstruct a timeline.
+    def legacy_timeline(self, revision: int):
+        directory = self.revision_dir(revision) if revision else self.root / 'auto'
+        timeline = directory / 'timeline.csv'
+        if not (directory / 'meta.json').is_file() and timeline.is_file():
+            return _read_csv(timeline)
+        return None
 
     def read_quality(self, revision: int) -> dict[str, Any]:
-        return read_json(self.revision_dir(revision) / 'quality.json',
-                         default={}) or {}
+        directory = self.revision_dir(revision) if revision else self.root / 'auto'
+        return read_meta(directory)['quality']
+
+    def prune_history(self) -> None:
+        active = self.current_revision()
+        protected = set(self.redo_history()) | {active}
+        inactive = [number for number in self.list_revisions() if number != active]
+        for number in inactive[:-5]:
+            path = self.revision_dir(number)
+            if number not in protected and path.resolve().parent == self.revisions_dir.resolve() and (
+                    self.revisions_dir.resolve().is_relative_to(self.session_dir.resolve())):
+                shutil.rmtree(path)
+        profiles = self.revision_profiles()
+        if len(profiles) > 1:
+            used = {read_meta(self.revision_dir(number))['manifest'].get('config_hash')
+                    for number in self.list_revisions()}
+            retained = {key: value for key, value in profiles.items() if key in used}
+            if len(retained) < len(profiles):
+                atomic_write_json(self.profiles_path, retained, compact=True)
 
     # -- activation -------------------------------------------------------
     def require_usable(self, revision: int) -> RevisionInfo:
@@ -232,6 +273,7 @@ class RevisionStore:
             'redo': redo,
             'stale': stale,
         })
+        self.prune_history()
         if info is not None:
             info.is_current = True
         return info

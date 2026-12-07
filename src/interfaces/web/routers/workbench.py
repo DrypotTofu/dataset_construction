@@ -10,8 +10,10 @@ from pydantic import BaseModel, Field
 
 from infrastructure.persistence.alignment_revisions import RevisionError
 from infrastructure.config.vocabulary_catalog import VocabularyCatalog
+from infrastructure.config.exporters import list_export_schemes, resolve_export_schemes
+from infrastructure.persistence.batch_export import batch_name
 from infrastructure.persistence.annotations import AnnotationConflict
-from infrastructure.persistence.atomic_io import read_json
+from infrastructure.persistence.export_report import read_export_report
 from infrastructure.persistence.lineage import read_lineage
 from domain.fingerprints import sha256_json
 from application.export.workbench import DatasetWorkbench, WorkbenchConflict
@@ -65,10 +67,15 @@ class HumanReview(BaseModel):
 class ExportRequest(BaseModel):
     key: str
     episodes: list[str]
+    schemes: list[str] | None = Field(default=None, min_length=1)
+    out_root: str | None = None
 
 
-def create_router(index, profile=None) -> APIRouter:
+def create_router(index, profile=None, *, settings=None) -> APIRouter:
     router = APIRouter(prefix='/api/v1/sessions/{name}/workbench', tags=['workbench'])
+
+    def export_root():
+        return settings.effective_export_root() if settings else str(index.root / '_exports')
 
     @contextmanager
     def context(name, vocabulary_id=None):
@@ -178,18 +185,22 @@ def create_router(index, profile=None) -> APIRouter:
     def export_plan(name: str):
         with context(name) as workbench:
             info = workbench.export_plan()
+            info.update(schemes=[scheme.public() for scheme in list_export_schemes()], export_root=export_root())
             group = workbench.session / 'dataset_export'
             lineage = read_lineage(group / 'lineage.json')
             if lineage:
-                report = read_json(Path(lineage.artifact.path) / 'export_report.json', default={})
+                report = read_export_report(Path(lineage.artifact.path) / 'export_report.json')
                 if (isinstance(report, dict)
                         and isinstance(report.get('source_key'), str)
                         and isinstance(report.get('episode_ids'), list)
                         and all(isinstance(item, str) for item in report['episode_ids'])):
-                    approved = {item['episode_id'] for item in info['episodes']}
+                    approved = {item['episode_id']: item for item in info['episodes']}
+                    digests = lineage.artifact.extra.get('frame_digests')
+                    frames_changed = digests is not None and digests != [
+                        approved.get(episode_id, {}).get('frame_sha256') for episode_id in report['episode_ids']]
                     info['last_export'] = {
                         **report, 'stale': (report['source_key'] != info['source_key']
-                                            or not set(report['episode_ids']) <= approved)}
+                                            or frames_changed or not set(report['episode_ids']) <= approved.keys())}
             return info
 
     @router.post('/export', status_code=202)
@@ -200,8 +211,15 @@ def create_router(index, profile=None) -> APIRouter:
             workbench.selected(body.key, body.episodes)
             argv = ['interfaces.cli', 'dataset', 'generate', '--session', str(workbench.session),
                     '--source-key', body.key, *[f'--episode={item}' for item in body.episodes]]
+            if body.schemes:
+                argv.extend(f'--scheme={scheme.id}' for scheme in resolve_export_schemes(body.schemes))
+            if body.out_root is not None and not body.out_root.strip():
+                raise ValueError('导出路径不能为空')
+            if body.out_root or body.schemes:
+                target = Path(body.out_root or export_root()).expanduser().resolve() / name / batch_name()
+                argv.extend(['--out', str(target)])
             key = sha256_json(['dataset-generate', str(workbench.session), body.key,
-                               sorted(set(body.episodes))])
+                               sorted(set(body.episodes)), body.schemes, body.out_root])
             return _pipeline.start('dataset-generate', '生成数据集', argv, data_root=index.root,
                                    session=workbench.session, config_hash=workbench.adjuster.config_hash,
                                    idempotency_key=key, reuse_succeeded=False,

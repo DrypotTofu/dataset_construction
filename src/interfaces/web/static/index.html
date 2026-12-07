@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <title>datacollection · 手术机器人多模态数据平台</title>
-  <link rel="stylesheet" href="style.css?v=4">
+  <link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
   <div id="app">
@@ -14,6 +14,7 @@
           <span id="root-current" title="">未读取数据目录…</span>
           <button id="btn-acq" title="相机绑定与数据采集">采集</button>
           <button id="btn-root" title="切换数据目录（其他磁盘 / 外置盘）">数据目录</button>
+          <button id="btn-batch-export">批量导出</button>
         </div>
         <div id="root-disk" class="sub"></div>
       </div>
@@ -26,53 +27,82 @@
         <span id="status-label" hidden></span>
         <span id="session-health" class="session-health" hidden></span>
         <span id="global-job" class="pipe-badge global-job" hidden></span>
+        <button id="btn-annot-layout" type="button" aria-pressed="false">标注同屏</button>
       </header>
-      <div id="camera-selector" aria-label="主视频画面选择">
-        <span class="camera-selector-title">显示画面</span>
-        <div id="camera-options"></div>
-        <span class="camera-preview-spec">预览 1280×720</span>
-      </div>
-      <section id="views">
-        <canvas id="cam-2" class="cam" width="1280" height="720" aria-label="左目内窥镜"></canvas>
-        <canvas id="cam-4" class="cam" width="1280" height="720" hidden aria-label="右目内窥镜"></canvas>
-        <canvas id="cam-1" class="cam" width="1280" height="720" aria-label="Arm1 腕部相机"></canvas>
-        <canvas id="cam-3" class="cam" width="1280" height="720" aria-label="Arm3 腕部相机"></canvas>
-        <div id="camera-empty" hidden>未选择画面，请在上方勾选需要查看的视频。</div>
-        <div id="preload-bar" hidden>
-          <div id="preload-track" class="preload-track" role="progressbar" aria-label="整段预加载进度"
-               aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="preload-fill"></div></div>
-          <span id="preload-text"></span>
+      <section class="workspace-panel" data-panel="video" aria-label="视频展示">
+        <header class="panel-head">
+          <button class="panel-toggle" type="button" aria-expanded="true" aria-controls="panel-video-body" aria-label="展开或收起视频展示">▾</button>
+          <h2>视频展示</h2>
+          <button class="panel-pin" type="button" aria-pressed="false" aria-label="固定视频展示">📌</button>
+        </header>
+        <div class="panel-body" id="panel-video-body">
+          <div id="camera-selector" aria-label="主视频画面选择">
+            <span class="camera-selector-title">显示画面</span>
+            <div id="camera-options"></div>
+            <span class="camera-preview-spec">预览 1280×720</span>
+          </div>
+          <section id="views">
+            <canvas id="cam-2" class="cam" width="1280" height="720" aria-label="左目内窥镜"></canvas>
+            <canvas id="cam-4" class="cam" width="1280" height="720" hidden aria-label="右目内窥镜"></canvas>
+            <canvas id="cam-1" class="cam" width="1280" height="720" aria-label="Arm1 腕部相机"></canvas>
+            <canvas id="cam-3" class="cam" width="1280" height="720" aria-label="Arm3 腕部相机"></canvas>
+            <div id="camera-empty" hidden>未选择画面，请在上方勾选需要查看的视频。</div>
+            <div id="preload-bar" hidden>
+              <div id="preload-track" class="preload-track" role="progressbar" aria-label="整段预加载进度"
+                   aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="preload-fill"></div></div>
+              <span id="preload-text"></span>
+            </div>
+          </section>
         </div>
       </section>
-      <div id="curve-bar" hidden>
-        <span class="curve-title">关节角：</span>
-        <button class="curve-btn" data-arm="all">全部</button>
-        <button class="curve-btn active" data-arm="1">arm1</button>
-        <button class="curve-btn" data-arm="2">arm2</button>
-        <button class="curve-btn" data-arm="3">arm3</button>
-        <button class="curve-btn" data-arm="4">arm4</button>
-        <span class="curve-hint">悬停读数 · 点击或拖动定位</span>
-      </div>
-      <div id="motion-wrap">
-        <canvas id="motion" width="960" height="200" aria-label="可交互关节角曲线"></canvas>
-        <div id="motion-tooltip" class="chart-tooltip" hidden></div>
-      </div>
-      <section id="robot-panel">
-        <div id="arm-tabs"></div>
-        <div id="arm-status"></div>
+      <section class="workspace-panel" data-panel="robot" aria-label="机械臂状态信息">
+        <header class="panel-head">
+          <button class="panel-toggle" type="button" aria-expanded="true" aria-controls="panel-robot-body" aria-label="展开或收起机械臂状态信息">▾</button>
+          <h2>机械臂状态信息</h2>
+          <button class="panel-pin" type="button" aria-pressed="false" aria-label="固定机械臂状态信息">📌</button>
+        </header>
+        <div class="panel-body" id="panel-robot-body">
+          <div id="curve-bar" hidden>
+            <span class="curve-title">关节角：</span>
+            <button class="curve-btn" data-arm="all">全部</button>
+            <button class="curve-btn active" data-arm="1">arm1</button>
+            <button class="curve-btn" data-arm="2">arm2</button>
+            <button class="curve-btn" data-arm="3">arm3</button>
+            <button class="curve-btn" data-arm="4">arm4</button>
+            <span class="curve-hint">悬停读数 · 点击或拖动定位</span>
+          </div>
+          <div id="motion-wrap">
+            <canvas id="motion" width="960" height="200" aria-label="可交互关节角曲线"></canvas>
+            <div id="motion-tooltip" class="chart-tooltip" hidden></div>
+          </div>
+          <section id="robot-panel">
+            <div id="arm-tabs"></div>
+            <div id="arm-status"></div>
+          </section>
+        </div>
       </section>
-      <section id="dataset-workbench" aria-label="数据集工作台">
-        <nav class="workbench-steps" aria-label="产出阶段">
-          <button type="button" data-stage="alignment">时间对齐</button>
-          <button type="button" data-stage="cleaning" disabled>视频清洗</button>
-          <button type="button" data-stage="annotations" disabled>任务标注</button>
-          <button type="button" data-stage="quality" disabled>质量验收</button>
-          <button type="button" data-stage="export" disabled>生成数据集</button>
-          <span id="workbench-dirty" role="status"></span>
-        </nav>
-        <div id="workbench-body"></div>
-        <p id="workbench-message" role="status"></p>
-        <div id="workbench-job"></div>
+      <section class="workspace-panel" data-panel="workbench" aria-label="标注与工作台操作">
+        <header class="panel-head">
+          <button class="panel-toggle" type="button" aria-expanded="true" aria-controls="panel-workbench-body" aria-label="展开或收起标注与工作台操作">▾</button>
+          <h2>标注与工作台操作</h2>
+          <button class="panel-pin" type="button" aria-pressed="false" aria-label="固定标注与工作台操作">📌</button>
+        </header>
+        <div class="panel-body" id="panel-workbench-body">
+          <section id="dataset-workbench" aria-label="数据集工作台">
+            <nav class="workbench-steps" aria-label="产出阶段">
+              <button type="button" data-stage="alignment">时间对齐</button>
+              <button type="button" data-stage="cleaning" disabled>视频清洗</button>
+              <button type="button" data-stage="annotations" disabled>任务标注</button>
+              <button type="button" data-stage="quality" disabled>质量验收</button>
+              <button type="button" data-stage="export" disabled>生成数据集</button>
+              <span id="workbench-dirty" role="status"></span>
+            </nav>
+            <div id="workbench-body"></div>
+            <p id="workbench-message" role="status"></p>
+            <details id="workbench-capture-audit" class="capture-audit" hidden></details>
+            <div id="workbench-job"></div>
+          </section>
+        </div>
       </section>
       <section id="transport">
         <div id="timeline" class="no-data">
@@ -198,6 +228,17 @@
           <div id="acq-hint" class="sub"></div>
         </div>
         <div class="acq-block">
+          <label for="export-dir-input" class="acq-head">数据集导出目录（批量 / 多方案导出输出位置）</label>
+          <div class="dialog-row">
+            <input id="export-dir-input" spellcheck="false" placeholder="默认 &lt;数据目录&gt;/_exports">
+            <button id="export-use-browse">用当前浏览目录</button>
+            <button id="export-use-default">默认 _exports</button>
+            <button id="export-save">保存</button>
+          </div>
+          <div id="export-dir-hint" class="sub"></div>
+          <div id="export-dir-recent" class="chips"></div>
+        </div>
+        <div class="acq-block">
           <div class="acq-head">回收站（删除的会话可从这里恢复或彻底清空）</div>
           <div class="dialog-row">
             <span id="trash-stat" class="sub">尚未扫描</span>
@@ -222,7 +263,60 @@
         <label class="chk" title="同时把采集输出目录改成这个目录">
           <input type="checkbox" id="root-sync-acq"> 同步采集输出目录
         </label>
+        <label class="chk" title="将导出目录设为新数据目录下的 _exports">
+          <input type="checkbox" id="root-sync-export"> 同步导出目录
+        </label>
         <button id="root-use" class="primary">使用此目录</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="batch-export-dialog" hidden>
+    <div class="dialog-box wide" role="dialog" aria-modal="true" aria-labelledby="batch-title">
+      <div class="dialog-head">
+        <span id="batch-title">批量导出</span>
+        <button id="batch-close" class="dialog-x" aria-label="关闭批量导出">×</button>
+      </div>
+      <div class="dialog-body">
+        <fieldset id="batch-options">
+          <legend>会话与导出设置</legend>
+          <div class="dialog-row">
+            <label for="batch-task">任务</label>
+            <select id="batch-task"><option value="">全部</option></select>
+            <button id="batch-select-all">全选可导出</button>
+            <button id="batch-clear">取消全选</button>
+            <button id="batch-refresh">刷新</button>
+            <span id="batch-summary" role="status"></span>
+          </div>
+          <ul id="batch-candidates" class="export-candidates"></ul>
+          <div class="acq-head">导出方案（可多选）</div>
+          <div id="batch-schemes" class="export-schemes"></div>
+          <div class="dialog-row">
+            <label for="batch-out-root">导出根目录</label>
+            <input id="batch-out-root" spellcheck="false">
+            <button id="batch-use-settings">用设置中的导出目录</button>
+          </div>
+          <div class="dialog-row">
+            <label for="batch-name">批次名</label>
+            <input id="batch-name" spellcheck="false">
+          </div>
+          <div id="batch-preview" class="export-path"></div>
+        </fieldset>
+        <div id="batch-progress" hidden>
+          <p id="batch-status" role="status"></p>
+          <progress id="batch-progress-bar" max="100" aria-label="批量导出进度"></progress>
+          <button id="batch-cancel">取消任务</button>
+          <p id="batch-result" class="export-path"></p>
+          <button id="batch-reveal" hidden>打开资源管理器</button>
+          <details id="batch-log-details">
+            <summary>任务日志</summary>
+            <pre id="batch-log"></pre>
+          </details>
+        </div>
+      </div>
+      <div class="dialog-foot">
+        <span id="batch-message" class="dialog-msg" role="status"></span>
+        <button id="batch-start" class="primary" disabled>开始批量导出</button>
       </div>
     </div>
   </div>
@@ -288,6 +382,7 @@
           <div id="acq-warn" class="acq-warn" hidden></div>
           <pre id="acq-log" hidden></pre>
         </div>
+        <div id="acq-audit" hidden></div>
       </div>
       <div class="dialog-foot">
         <span id="acq-msg" class="dialog-msg" role="status"></span>
@@ -307,9 +402,9 @@
   <script src="core/events.js"></script>
   <script src="core/request-gate.js"></script>
   <script src="core/session-store.js"></script>
-  <script src="core/job-store.js"></script>
-  <script src="app.js?v=4"></script>
-  <script src="workbench/fragments.js?v=4"></script>
-  <script src="workbench/index.js?v=11"></script>
+  <script src="core/job-store.js?v=1"></script>
+  <script src="app.js?v=8"></script>
+  <script src="workbench/fragments.js?v=5"></script>
+  <script src="workbench/index.js?v=17"></script>
 </body>
 </html>

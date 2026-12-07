@@ -1,4 +1,5 @@
 {
+  "scheme": {"id": "lerobot_task", "name": "整任务 LeRobot（含子任务 IR）", "description": "整任务导出为一个 Episode，子任务区间标注保留在 Episode IR 中"},
   "dataset": {
     "format": "lerobot",
     "format_version": "3.0",
@@ -6,7 +7,7 @@
     "instruction_level": "task",
     "on_invalid": "reject",
     "video_codec": "libx264",
-    "chunk_steps": 60,
+    "chunk_steps": 1,
     "min_duration_s": 0,
     "preserve_source_timestamps": true
   }

@@ -160,6 +160,7 @@ class SessionIndex:
         d = self.session_dir(name)
         align_path = versioned_grid(d)
         metadata = load_session_json(d)
+        audit = metadata.get('capture_audit')
         cameras = camera_bindings(metadata)
         annotations = {'status': 'pending', 'reviewed_by': '', 'reviewed_at': '', 'trim': None}
         annotation_revision = 0
@@ -192,10 +193,14 @@ class SessionIndex:
             'alignment_revision': revision,
             'annotation_revision': annotation_revision,
             'alignment_quality_ok': bool(quality.get('ok', True)),
+            'capture_audit_ok': bool(audit.get('ok', True)) if isinstance(audit, dict) else None,
             'stale': read_stale(d),
         }
         if annotation_error:
             info['annotation_error'] = annotation_error
+        if isinstance(audit, dict):
+            info['capture_audit'] = {key: audit[key] for key in ('ok', 'error_count', 'warning_count', 'issues')
+                                     if key in audit}
         if align_path is not None:
             # count rows instead of parsing: listing a root parses EVERY
             # alignment CSV with pandas otherwise (~0.3 s and a ~140 MB frame
