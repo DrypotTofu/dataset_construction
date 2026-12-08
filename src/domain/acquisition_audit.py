@@ -122,15 +122,17 @@ def _audit_stream(stream: StreamAuditSeries, timestamps: list[int], core_start: 
         for start, end in zip(timestamps, timestamps[1:]):
             if start >= core_end or end <= core_start:
                 continue
-            dt = end - start
+            clipped_start = max(start, core_start)
+            clipped_end = min(end, core_end)
+            dt = clipped_end - clipped_start
             max_gap = max(max_gap, dt)
             if camera and dt >= error_gap:
-                gaps.append((start, end, f'间隔 {dt / 1e6:.3f} ms'))
+                gaps.append((clipped_start, clipped_end, f'间隔 {dt / 1e6:.3f} ms'))
                 estimated_drops += max(2, round(dt / period) - 1)
             elif camera and dt >= warn_gap:
-                drops.append((start, end, f'间隔 {dt / 1e6:.3f} ms'))
+                drops.append((clipped_start, clipped_end, f'间隔 {dt / 1e6:.3f} ms'))
             elif not camera and dt > error_gap:
-                gaps.append((start, end, f'间隔 {dt / 1e6:.3f} ms'))
+                gaps.append((clipped_start, clipped_end, f'间隔 {dt / 1e6:.3f} ms'))
         invalid_values = set() if camera else {timestamp for timestamp in stream.invalid_value_timestamps_ns
                                                 if core_start <= timestamp <= core_end}
         if invalid_values:

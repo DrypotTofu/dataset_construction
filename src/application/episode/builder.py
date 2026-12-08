@@ -288,6 +288,7 @@ class EpisodeBuilder:
         action_rows = list(map(tuple, actions.tolist()))
         samples: list[SampleIR] = []
         dropped_windows = 0
+        last_sample_row_idx = 0
         for i in range(len(rows) - chunk_steps):
             row = rows[i]
             issues = tuple(dict.fromkeys(
@@ -298,7 +299,7 @@ class EpisodeBuilder:
             chunk = tuple(action_rows[i:i + chunk_steps])
             state = tuple(states[i].tolist())
             mask = tuple(masks[i])
-            robot_timestamp = row.get(self.robot_timestamp_column)
+            last_sample_row_idx = i
             samples.append(SampleIR(
                 index=len(samples),
                 timeline_timestamp_ns=int(row['timeline_timestamp_ns']),
@@ -310,14 +311,14 @@ class EpisodeBuilder:
                 quality_flags=issues or _flags(row),
                 frames=self._frames(row),
                 instrument_type=_instrument_type(row),
-                robot_source_timestamp_ns=int(robot_timestamp) if robot_timestamp not in (None, '') else None,
+                robot_source_timestamp_ns=_optional_int(row.get(self.robot_timestamp_column)),
             ))
 
         if not samples:
             raise EpisodeBuildError('no sample survived chunk construction')
         start_ns = int(rows[0]['timeline_timestamp_ns'])
-        duration = (int(rows[-1]['timeline_timestamp_ns']) if per_frame
-                    else samples[-1].timeline_timestamp_ns) - samples[0].timeline_timestamp_ns
+        last_covered_row = rows[-1] if per_frame else rows[last_sample_row_idx + chunk_steps]
+        duration = int(last_covered_row['timeline_timestamp_ns']) - samples[0].timeline_timestamp_ns
         if duration < self.spec.min_duration_ns:
             raise EpisodeBuildError(
                 f'duration {duration} ns < min_duration_ns '
@@ -423,6 +424,13 @@ class EpisodeBuilder:
                 timestamp_kind=str(row.get(kind) or ''),
             )
         return frames
+
+
+def _optional_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _median_step(rows: list[dict[str, Any]]) -> int:

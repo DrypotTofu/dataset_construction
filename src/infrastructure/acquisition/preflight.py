@@ -1,8 +1,10 @@
 """Hardware and storage adapters for recording preflight."""
 from __future__ import annotations
 
+import math
 import shutil
 import time
+from ctypes import Array
 from pathlib import Path
 
 import cv2
@@ -74,8 +76,10 @@ def _robot_check(source: dict, timeout_s: float = 5.0) -> dict:
     ams_port = int(source.get('ams_port', 851))
     ip = source.get('ip_address', '192.168.22.22')
     symbols = source.get('symbols') or {}
-    symbol = (symbols.get('joint_angles') or symbols.get('armframe_positions')
-              or 'MAIN.MonitorTask')
+    symbol_key = next((key for key in ('joint_angles', 'armframe_positions')
+                       if symbols.get(key)), None)
+    symbol = symbols[symbol_key] if symbol_key else 'MAIN.MonitorTask'
+    shape = (source.get('symbol_shapes') or {}).get(symbol_key)
     try:
         ads = load_ads()
     except ADSUnavailableError as e:
@@ -86,12 +90,18 @@ def _robot_check(source: dict, timeout_s: float = 5.0) -> dict:
         plc = ads.Connection(ams_net_id, ams_port, ip)
         plc.open()
         plc.set_timeout(int(timeout_s * 1000))
-        value = plc.read_by_name(symbol, ads.PLCTYPE_ARR_REAL(32))
+        if shape:
+            n = math.prod(int(dimension) for dimension in shape)
+            value = plc.read_by_name(symbol, ads.PLCTYPE_ARR_REAL(n))
+        else:
+            value = plc.read_by_name(symbol)
         dt = (time.perf_counter() - t0) * 1000
+        values = value[:3] if isinstance(value, (Array, list, tuple)) else [value]
+        preview = [round(item, 3) if isinstance(item, float) else item for item in values]
         return {'ok': True, 'symbol': symbol,
                 'detail': f'ADS 连接成功 {ams_net_id}:{ams_port} via {ip}，'
                           f'读取 {symbol} 用时 {dt:.0f} ms（前 3 值 '
-                          f'{[round(float(v), 3) for v in list(value)[:3]]}）'}
+                          f'{preview}）'}
     except Exception as e:                       # noqa: BLE001 — report, never raise
         return {'ok': False, 'symbol': symbol,
                 'detail': f'ADS 连接/读取失败 {ams_net_id}:{ams_port} via {ip}: {e}'}

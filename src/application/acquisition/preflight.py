@@ -43,8 +43,8 @@ def estimate_rate(cfg) -> dict:
         w = int(source.get('width') or (2048 if mvs else 1280))
         h = int(source.get('height') or (1536 if mvs else 720))
         pixels += w * h
-        fps = float(source.get('target_fps') or source.get('fps') or
-                    (39 if mvs else 60))
+        fps = float(source.get('target_fps') or source.get('trigger_fps') or
+                    source.get('fps') or DEFAULT_ROWS_PER_S)
         pixels_per_s += w * h * fps
         rows_per_s = max(rows_per_s, fps)
         cams.append(f"{source.get('name')} {w}x{h}")

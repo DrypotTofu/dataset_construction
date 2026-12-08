@@ -84,7 +84,8 @@ const state = {
   annotationRevision: 0, // v2 annotation revision
   stale: null, // {artifacts:[...]} from the backend lineage
   qualityOk: true, // active alignment revision quality gate
-  refreshing: false, // dedupe concurrent alignment.changed refreshes
+  refreshing: false,
+  refreshQueued: null,
   motionRows: [],
   motionJoints: {}, // arm -> joint -> degrees (downsampled)
   motionLayout: [], // canvas plot bounds for coordinate-accurate scrubbing
@@ -907,6 +908,10 @@ function closeBatchExport() {
 
 async function startBatchExport() {
   if ($('batch-start').disabled) return;
+  if (!datacollectionJobs) {
+    batchMessage('后台任务模块未加载，请刷新页面后重试', true);
+    return;
+  }
   batchExport.submitting = true;
   updateBatchControls();
   batchMessage('正在提交…');
@@ -930,7 +935,8 @@ async function startBatchExport() {
 }
 
 async function updateBatchLog(id) {
-  if ($('batch-export-dialog').hidden || !$('batch-log-details').open || batchExport.loadingLog) return;
+  if (!datacollectionJobs || $('batch-export-dialog').hidden ||
+      !$('batch-log-details').open || batchExport.loadingLog) return;
   const terminal = datacollectionJobs.get(id)?.terminal;
   batchExport.loadingLog = true;
   try {
@@ -1170,9 +1176,10 @@ function renderAcqTarget() {
 }
 
 function applyAcqTargetReport(report, disk = true, name = true) {
-  const config = report.checks.find((c) => c.id === 'config' && c.status === 'fail');
-  if (disk) state.acqDisk = report.disk || (config && { ok: false, detail: config.detail });
-  if (name) state.acqNameCheck = report.checks.find((c) => c.id === 'name');
+  const checks = report?.checks ?? [];
+  const config = checks.find((c) => c.id === 'config' && c.status === 'fail');
+  if (disk) state.acqDisk = report?.disk || (config && { ok: false, detail: config.detail });
+  if (name) state.acqNameCheck = checks.find((c) => c.id === 'name');
   renderAcqTarget();
   updateAcqControls();
 }
@@ -1282,7 +1289,7 @@ async function previewAllCameras() {
   grid.replaceChildren();
   await withAcqAction(async () => {
     const previews = [];
-    for (const cam of cfg.cameras.filter((c) => c.enabled)) {
+    for (const cam of (cfg.cameras ?? []).filter((c) => c.enabled)) {
       const figure = document.createElement('figure');
       const label = document.createElement('figcaption');
       label.textContent = cameraLabel(cam.stream_id || cam.name);
@@ -1378,7 +1385,7 @@ function renderAcqChecks() {
 function applyAcqPreflight(report) {
   clearTimeout(state.acqTargetTimer);
   state.acqTargetRequest += 1;
-  state.acqHardware = report.checks.filter((c) => c.id === 'cameras' || c.id === 'robot');
+  state.acqHardware = (report?.checks ?? []).filter((c) => c.id === 'cameras' || c.id === 'robot');
   renderAcqChecks();
   applyAcqTargetReport(report);
 }
@@ -1431,11 +1438,12 @@ async function startRecording() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ config, name, reserve_minutes }),
       });
-      if (out.busy) {
+      if (out?.busy) {
         setAcqMsg('已有录制在进行中', 'err');
         return;
       }
-      applyAcqPreflight(out.preflight);
+      if (out?.preflight) applyAcqPreflight(out.preflight);
+      if (!out) throw new Error('服务未返回录制状态');
       state.acqWasRecording = true;
       setAcqState(out);
       setAcqMsg('已启动，等待录制开始…', 'ok');
@@ -1495,7 +1503,7 @@ function updateAcqControls() {
   const st = state.acqStatus;
   const saving = state.acqStopPending || st?.state === 'stopping';
   const busy = state.acqAction || state.acqLoading || acqRunning() || saving;
-  const cameraEnabled = cfg?.cameras.some((c) => c.enabled);
+  const cameraEnabled = cfg?.cameras?.some((c) => c.enabled);
   const deviceFailed = state.acqHardware.some((c) => c.status === 'fail');
   const status = $('acq-state');
   status.textContent = saving
@@ -1911,18 +1919,22 @@ function resetSessionView() {
 // grid, so a closed dialog can never leave pre-correction frames on screen.
 async function refreshAfterAlignment(reason) {
   const name = state.session;
-  if (!name || state.refreshing) return;
+  if (!name) return;
+  if (state.refreshing) {
+    state.refreshQueued = { name, reason };
+    return;
+  }
   state.refreshing = true;
   const token = datacollectionRequests ? datacollectionRequests.begin('refresh') : null;
   const stillCurrent = () =>
     state.session === name &&
     (!datacollectionRequests || !token || datacollectionRequests.isCurrent(token));
-  clearFrameCache();
-  for (const cam of CAMERAS) {
-    const cv = $(`cam-${CAMERA_SLOTS[cam]}`);
-    if (cv) cv.getContext('2d').clearRect(0, 0, cv.width, cv.height);
-  }
   try {
+    clearFrameCache();
+    for (const cam of CAMERAS) {
+      const cv = $(`cam-${CAMERA_SLOTS[cam]}`);
+      if (cv) cv.getContext('2d').clearRect(0, 0, cv.width, cv.height);
+    }
     const info = await api(`/api/sessions/${encodeURIComponent(name)}`);
     if (!stillCurrent()) return;
     state.nRows = info.n_rows || 0;
@@ -1950,6 +1962,9 @@ async function refreshAfterAlignment(reason) {
     toast('刷新对齐状态失败: ' + error.message, 'err');
   } finally {
     state.refreshing = false;
+    const queued = state.refreshQueued;
+    state.refreshQueued = null;
+    if (queued && queued.name === state.session) await refreshAfterAlignment(queued.reason);
   }
 }
 
@@ -3444,6 +3459,7 @@ $('batch-log-details').ontoggle = () => {
   if (batchExport.jobId) updateBatchLog(batchExport.jobId);
 };
 $('batch-cancel').onclick = async () => {
+  if (!datacollectionJobs) return;
   $('batch-cancel').disabled = true;
   try {
     await datacollectionJobs.cancel(batchExport.jobId);
@@ -3452,7 +3468,7 @@ $('batch-cancel').onclick = async () => {
   }
 };
 $('batch-reveal').onclick = async () => {
-  const path = datacollectionJobs.get(batchExport.jobId)?.out;
+  const path = datacollectionJobs?.get(batchExport.jobId)?.out;
   if (!path) return;
   try {
     await writeJson('/api/fs/reveal', 'POST', { path });

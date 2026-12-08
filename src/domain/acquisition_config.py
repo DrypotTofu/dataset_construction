@@ -15,7 +15,7 @@ def iter_camera_sources(sources: list[dict[str, Any]]):
             continue
         for camera in source.get('cameras') or []:
             child = {key: source[key] for key in (
-                'width', 'height', 'fps', 'image_format', 'timestamp_policy',
+                'width', 'height', 'fps', 'trigger_fps', 'image_format', 'timestamp_policy',
                 'enabled') if key in source}
             child.update(camera)
             child.update(type='mvs_camera_process', name=camera['stream_id'],

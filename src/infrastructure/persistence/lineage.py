@@ -116,18 +116,29 @@ def read_lineage(path: str | Path) -> LineageRecord | None:
 
 
 def read_stale(session_dir: str | Path) -> dict[str, Any] | None:
-    root = Path(session_dir)
+    root = Path(session_dir).resolve()
     pointer = read_json(root / 'alignment' / 'current.json') or {}
     data = pointer.get('stale') or {}
-    marked = set(data.get('artifacts', ()))
+    marked = {name for name in (data.get('artifacts') or ()) if isinstance(name, str)}
     current = input_snapshot(root)
     pending = []
     for name in sorted(marked | {'episodes', 'dataset_export'}):
-        if name not in ('episodes', 'dataset_export'):
-            artifact = root / name
-            sidecar = (artifact / 'lineage.json' if artifact.is_dir()
+        relative = Path(name)
+        if not relative.parts or relative.anchor or '..' in relative.parts:
+            continue
+        artifact = root / relative
+        try:
+            if not artifact.resolve().is_relative_to(root):
+                continue
+            sidecar = (artifact / 'lineage.json'
+                       if name in ('episodes', 'dataset_export') or artifact.is_dir()
                        else artifact.with_suffix(artifact.suffix + '.lineage.json'))
-            lineage = read_lineage(sidecar)
+            if not sidecar.resolve().is_relative_to(root):
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        lineage = read_lineage(sidecar)
+        if name not in ('episodes', 'dataset_export'):
             if lineage:
                 if (lineage.artifact.alignment_revision != current['alignment_revision']
                         or not snapshot_matches(root, lineage.artifact.extra.get('inputs'), current)):
@@ -135,9 +146,8 @@ def read_stale(session_dir: str | Path) -> dict[str, Any] | None:
             elif artifact.exists():
                 pending.append(name)
             continue
-        lineage = read_lineage(root / name / 'lineage.json')
         if lineage is None:
-            if name in marked and (root / name).exists():
+            if name in marked and artifact.exists():
                 pending.append(name)
         elif not snapshot_matches(root, lineage.artifact.extra.get('inputs'), current):
             pending.append(name)

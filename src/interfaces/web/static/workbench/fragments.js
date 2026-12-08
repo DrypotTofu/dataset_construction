@@ -126,6 +126,8 @@
       this.baseline = structuredClone(this.document);
       this.base = payload.base_revision;
       this.migrate = false;
+      this.undo.length = 0;
+      this.redo.length = 0;
       this.pruneBatchSelection();
     }
 

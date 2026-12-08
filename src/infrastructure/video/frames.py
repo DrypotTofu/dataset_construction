@@ -216,12 +216,6 @@ class PreloadRegistry:
 
     def _run(self, grid: FrameGrid, cache: Path, j: dict,
              widths: dict[str, int]) -> None:
-        if not widths:
-            with self._lock:
-                j.update(running=False, error='没有可预加载的图像流')
-            _append_preload_log(j, j['error'])
-            return
-
         def cache_frame(item: tuple[Path, tuple[Path, int, int]]) -> int:
             if j['cancel'].is_set():
                 return 0
@@ -233,6 +227,9 @@ class PreloadRegistry:
 
         error = None
         try:
+            if not widths:
+                error = '没有可预加载的图像流'
+                return
             total = len(grid.rows)
             for seg in range(j['segments']):
                 if j['cancel'].is_set():
@@ -265,12 +262,16 @@ class PreloadRegistry:
             traceback.print_exc()
             error = f'{type(e).__name__}: {e}'
         finally:
-            if not error and j['current'] != j['total']:
-                error = f"{j['total'] - j['current']} 个预览帧未缓存"
-            _append_preload_log(
-                j, f"结束：{j['current']}/{j['total']} 帧；{error or '全部缓存完成'}")
             with self._lock:
+                cancelled = j['cancel'].is_set()
+                if cancelled:
+                    error = None
+                elif not error and j['current'] != j['total']:
+                    error = f"{j['total'] - j['current']} 个预览帧未缓存"
                 j.update(running=False, error=error)
+            result = '已取消' if cancelled else error or '全部缓存完成'
+            _append_preload_log(
+                j, f"结束：{j['current']}/{j['total']} 帧；{result}")
 
 
 def _append_preload_log(job: dict, message: str) -> None:
@@ -326,7 +327,7 @@ def _ensure_cached_jpeg(path: Path, source: Path, max_width: int) -> bool:
     with _JPEG_LOCKS[hash(path) % len(_JPEG_LOCKS)]:
         if _has_cached_jpeg(path):
             return True
-        _jpeg_lru(path, source, max_width)
+        _encode_preview_fname(path, source, max_width)
         return _has_cached_jpeg(path)
 
 

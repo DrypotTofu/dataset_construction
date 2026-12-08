@@ -22,6 +22,7 @@
     dirty: false,
   });
   const state = createDefaultState();
+  let warnedMissingBus = false;
 
   function snapshot() {
     // The payload objects are read-only views owned by the caller.
@@ -30,7 +31,11 @@
 
   function emit(reason) {
     const bus = global.datacollection?.events;
-    if (!bus) throw new Error('session store requires the event bus');
+    if (!bus) {
+      if (!warnedMissingBus) console.warn('Session store event bus is unavailable');
+      warnedMissingBus = true;
+      return;
+    }
     bus.emit('session.changed', { reason, ...snapshot() });
   }
 

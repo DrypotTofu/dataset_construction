@@ -467,6 +467,8 @@ class AlignmentAdjuster:
             timeline_count = sum(1 for _ in iter_timeline_rows(result.rows, self.manifest.stream_ids))
             quality = self._quality_for(result, stage=adjustment.stage,
                                         base_rows=self.reference_rows(current))
+            if force and activate and not quality['ok'] and not quality['gate']['can_force']:
+                raise AdjustmentError('alignment quality gate cannot be overridden')
             forced = force and quality['gate']['can_force']
             require_running_job()
             manifest = {

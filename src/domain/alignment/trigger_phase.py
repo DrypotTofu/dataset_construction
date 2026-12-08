@@ -151,8 +151,9 @@ def search_shared_trigger_phase(
     anchor_absolute = np.asarray(anchor_timestamps_ns, dtype=np.int64)
     if anchor_absolute.size < 2 or not exposure_delays_ns:
         raise ValueError('at least two anchor frames and one wrist are required')
-    if trigger_fps <= 0 or coarse_step_ns <= 0 or fine_step_ns <= 0:
-        raise ValueError('trigger rate and search steps must be positive')
+    if not all(math.isfinite(value) and value > 0
+               for value in (trigger_fps, coarse_step_ns, fine_step_ns)):
+        raise ValueError('trigger rate and search steps must be positive and finite')
     if min(exposure_delays_ns.values()) < 0:
         raise ValueError('exposure delays must be non-negative')
     origin = int(anchor_absolute[0])

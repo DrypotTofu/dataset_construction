@@ -107,39 +107,57 @@ class AcquisitionJob:
         return self.proc.poll() is None
 
     def _watch(self) -> None:
-        code = self.proc.wait()
-        self.refresh()
-        with self._lock:
-            if self._process_tree is not None:
-                try:
-                    self._process_tree.terminate()
-                except OSError as exc:
-                    self._warnings.append(f'进程树清理异常：{exc}')
-                    logger.warning('Could not clean up recorder workers: %s', exc)
-                finally:
-                    self._process_tree.close()
+        code = None
+        try:
+            try:
+                code = self.proc.wait()
+                self.refresh()
+            finally:
+                self._close_process_tree()
+
             metadata = load_session_json(self.session_dir) if self.session_dir is not None else {}
             audit = metadata.get('capture_audit')
-            if isinstance(audit, dict):
-                self._audit = audit
-            self.exit_code = code
-            self.stopped_at = self.stopped_at or time.time()
-            if code == 2 and self._audit and self._audit.get('ok') is False:
+            with self._lock:
+                if isinstance(audit, dict):
+                    self._audit = audit
+                self.exit_code = code
+                self.stopped_at = self.stopped_at or time.time()
+                if code == 2 and self._audit and self._audit.get('ok') is False:
+                    self.state = 'error'
+                    count = self._audit.get('error_count', 0)
+                    self.error = f'采后审查未通过（发现 {count} 项错误，数据已保留）'
+                elif code == 2 and self._audit_marker.get('status') == 'fail':
+                    self.state = 'error'
+                    self.error = '采后审查未通过（结构化结果不可读，请查看日志；数据已保留）'
+                elif self.state != 'error':
+                    self.state = 'done' if code == 0 else 'error'
+                    if code != 0 and not self.error:
+                        self.error = f'采集进程退出码 {code}（详见日志）'
+            self._sample_size(force=True)
+        except Exception as exc:
+            with self._lock:
+                self.exit_code = code
+                self.stopped_at = self.stopped_at or time.time()
                 self.state = 'error'
-                self.error = f"采后审查未通过（发现 {self._audit['error_count']} 项错误，数据已保留）"
-            elif code == 2 and self._audit_marker.get('status') == 'fail':
-                self.state = 'error'
-                self.error = '采后审查未通过（结构化结果不可读，请查看日志；数据已保留）'
-            elif self.state != 'error':
-                self.state = 'done' if code == 0 else 'error'
-                if code != 0 and not self.error:
-                    self.error = f'采集进程退出码 {code}（详见日志）'
-        self._sample_size(force=True)
-        # tidy up the per-job flag; its only purpose was this one recording
-        try:
-            self.stop_file.unlink(missing_ok=True)
-        except OSError:
-            pass
+                self.error = f'采集进程监护失败：{exc or type(exc).__name__}'
+            logger.exception('Acquisition watcher failed for %s', self.id)
+        finally:
+            try:
+                self.stop_file.unlink(missing_ok=True)
+            except OSError:
+                logger.warning('Could not remove acquisition stop file %s', self.stop_file,
+                               exc_info=True)
+
+    def _close_process_tree(self) -> None:
+        with self._lock:
+            tree = self._process_tree
+            if tree is None:
+                return
+            self._process_tree = None
+            try:
+                tree.terminate()
+            finally:
+                tree.close()
 
     @staticmethod
     def _directory_size(root: Path) -> int:
@@ -388,10 +406,11 @@ class AcquisitionJob:
             if self._process_tree is not None or self.proc.poll() is None or sys.platform != 'win32':
                 tree_error = None
                 try:
-                    if self._process_tree is not None:
-                        with self._lock:
-                            self._process_tree.terminate()
-                    else:
+                    with self._lock:
+                        tree = self._process_tree
+                        if tree is not None:
+                            tree.terminate()
+                    if tree is None and (self.proc.poll() is None or sys.platform != 'win32'):
                         kill_process_tree(self.proc, timeout_s=KILL_WAIT_S)
                 except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
                     tree_error = str(exc)

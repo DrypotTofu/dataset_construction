@@ -279,6 +279,8 @@ class TwinCATSource(DataSource):
         t_recv_ns: int,
         conn_id: int = 0,
         arm_idx: int | None = None,
+        *,
+        update_master_offset: bool = True,
     ) -> DataSample:
         """Construct a DataSample for a specific arm.
 
@@ -298,6 +300,7 @@ class TwinCATSource(DataSource):
 
         Args:
             arm_idx: Zero-based arm index. If None, uses ``selected_arm - 1``.
+            update_master_offset: Apply the PLC clock correction for this read.
         """
         if arm_idx is None:
             arm_idx = self.config.selected_arm - 1
@@ -336,7 +339,8 @@ class TwinCATSource(DataSource):
             sample_ts_ns = timestamp_ns_pc + master_offset_ns
         elif self.config.timestamp_mode == 'twincat':
             sample_ts_ns = timestamp_ns_plc
-            self._update_twincat_master_offset(sample_ts_ns, pc_arrival_ns, conn_id)
+            if update_master_offset:
+                self._update_twincat_master_offset(sample_ts_ns, pc_arrival_ns, conn_id)
         else:
             raise ValueError(
                 f"Unsupported timestamp_mode: {self.config.timestamp_mode}"
@@ -460,11 +464,11 @@ class TwinCATSource(DataSource):
                 t_recv_ns = host_realtime_ns()
 
                 if self.config.output_all_arms:
-                    # Output one sample per arm (1..4) from the same ADS read.
+                    # Update on the last arm so all four samples use the pre-update offset.
                     for arm_idx in range(4):
                         sample = self._build_sample(
                             t_send_ns, arrays, plc, t_send_ns, t_recv_ns,
-                            conn_id, arm_idx=arm_idx
+                            conn_id, arm_idx=arm_idx, update_master_offset=(arm_idx == 3),
                         )
                         # Tag sample with per-arm source name so the writer can
                         # dispatch to separate CSV files.

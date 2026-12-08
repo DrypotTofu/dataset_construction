@@ -87,31 +87,32 @@ def create_router(index, profile=None) -> APIRouter:
         try:
             stat = metadata_path.stat()
             key = (session_root, stream_id, metadata_path, stat.st_size, stat.st_mtime_ns)
-        except OSError:
+        except FileNotFoundError:
             key = None
         try:
             manifest_stat = (session_root / 'session.json').stat()
             manifest_stamp = (manifest_stat.st_size, manifest_stat.st_mtime_ns)
-        except OSError:
+        except FileNotFoundError:
             manifest_stamp = None
         with sample_lookup_lock:
             cached = sample_lookups.get(key)
             if cached is not None and cached[0] == manifest_stamp:
                 sample_lookups.move_to_end(key)
                 return cached[1]
-            try:
-                manifest = build_session_manifest(session_root)
-            except ValueError as exc:
-                raise HTTPException(422, str(exc)) from exc
-            spec = manifest.require(stream_id)
-            if spec.modality != 'image' or key is None:
-                raise ValueError('camera metadata is unavailable')
-            lookup = camera_sample_lookup(session_root, spec)
+        try:
+            manifest = build_session_manifest(session_root)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        spec = manifest.require(stream_id)
+        if spec.modality != 'image' or key is None:
+            raise ValueError('camera metadata is unavailable')
+        lookup = camera_sample_lookup(session_root, spec)
+        with sample_lookup_lock:
             sample_lookups[key] = (manifest_stamp, lookup)
             sample_lookups.move_to_end(key)
             if len(sample_lookups) > 64:
                 sample_lookups.popitem(last=False)
-            return lookup
+        return lookup
 
     def preview_proof(adjuster: AlignmentAdjuster, body: AdjustmentIn) -> str:
         from infrastructure.persistence.workbench import create_dataset_workbench
@@ -222,12 +223,10 @@ def create_router(index, profile=None) -> APIRouter:
                         and path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.bmp', '.webp')):
                     raise HTTPException(404, 'image sample not found')
                 samples.append((item.row, path))
-            data = frames.sample_batch_bin(name, body.stream_id, samples, body.max_width,
-                                           root=data_root)
-        except HTTPException:
-            raise
-        except (KeyError, ValueError, OSError) as exc:
+        except (KeyError, ValueError, FileNotFoundError) as exc:
             raise HTTPException(404, 'image sample not found') from exc
+        data = frames.sample_batch_bin(name, body.stream_id, samples, body.max_width,
+                                       root=data_root)
         return Response(content=data, media_type='application/octet-stream',
                         headers={'Cache-Control': 'no-store'})
 

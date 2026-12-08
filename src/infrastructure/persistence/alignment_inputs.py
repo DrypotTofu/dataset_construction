@@ -208,7 +208,7 @@ def _arm(fingerprint, arm_id):
     except (pd.errors.EmptyDataError, ValueError):
         table = _read_table(path)
     if 'arm' in table:
-        table = table.loc[_integers(table.pop('arm')) == arm_id]
+        table = table.loc[(_integers(table.pop('arm')) == arm_id).fillna(False)]
     stamps = _integers(table.get('timestamp_ns', pd.Series(dtype=str)), parse_ns)
     stamps = stamps.dropna().sort_values(kind='stable')
     if stamps.empty:

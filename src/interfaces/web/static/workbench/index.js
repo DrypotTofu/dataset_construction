@@ -287,7 +287,8 @@
       versions ? request(current, '/alignment/revisions') : Promise.resolve(null),
     ]);
     if (!alive(current)) return;
-    if (current.alignment?.key && current.alignment.key !== alignment.key) {
+    const keyChanged = current.alignment && current.alignment.key !== alignment.key;
+    if (keyChanged) {
       current.annotationsReady = false;
       current.cleaner = null;
       current.cleaning = null;
@@ -298,10 +299,10 @@
     current.alignment = alignment;
     if (revisions) current.revisions = revisions;
     const available = alignmentStreams(current);
-    if (!available.some((stream) => stream.id === current.stream)) {
-      current.stream = available[0]?.id;
-      resetOffset(current);
-    }
+    const stream = available.some((item) => item.id === current.stream)
+      ? current.stream : available[0]?.id;
+    if (keyChanged || stream !== current.stream) resetOffset(current);
+    current.stream = stream;
   }
 
   async function loadCleaning(current) {
@@ -510,6 +511,7 @@
     if (updateField) current.offsetInput.value = formatOffset(current.delta);
     message('');
     paintOffset(current);
+    paintOffsetComparison(current);
     updateNavigation();
   }
 
@@ -521,11 +523,32 @@
     const text = delta ? `${target} ${direction} ${Math.abs(delta).toFixed(3)} ms` : direction;
     current.offsetText.textContent = text;
     current.offsetText.title = text;
-    const locked = !!current.pendingWrite || busy(current, 'alignment-auto', 'adjust-apply');
-    if (current.apply) current.apply.disabled = !current.preview || locked;
+    const running = busy(current, 'alignment-auto', 'adjust-apply');
+    const locked = !!current.pendingWrite || running;
+    current.alignmentStateLabel.textContent = alignmentStateLabel(current, running);
+    if (current.apply) {
+      current.apply.disabled = !current.preview || locked;
+      current.apply.textContent = current.comparison?.can_force && !current.comparison.can_apply
+        ? '强制应用当前调整' : '应用当前调整';
+    }
+    if (current.autoAlign) current.autoAlign.disabled = running || !!current.alignment.revision || current.offsetDirty;
     if (current.discardOffset) current.discardOffset.disabled = !current.offsetDirty || locked;
     if (current.reviewAlignment) current.reviewAlignment.disabled =
       locked || current.offsetDirty || !current.alignment.gate_ok || current.alignment.reviewed;
+  }
+
+  function paintOffsetComparison(current) {
+    const { comparisonRange, comparisonDetails, comparison: result } = current;
+    comparisonRange.hidden = comparisonDetails.hidden = !result;
+    comparisonDetails.replaceChildren();
+    if (!result) {
+      comparisonDetails.open = false;
+      return;
+    }
+    comparisonRange.textContent =
+      `预览范围：第 ${result.window_rows[0].row}–${result.window_rows.at(-1).row} 行。` +
+      '使用主视频区播放按钮连续循环检查，机器人曲线与状态随时间行同步。';
+    comparisonDetails.append(el('summary', '查看前后对比与详细指标'), comparison(current));
   }
 
   function previewPlan(current, payload) {
@@ -653,7 +676,10 @@
             : '当前预览无法应用，请调整偏移后重新预览。')
             + ' ' + gateSummary({...gate, pose_coverage: metrics?.pose_coverage}),
     );
-    render();
+    if (current.stage === 'alignment' && current.offsetInput?.isConnected) {
+      paintOffset(current);
+      paintOffsetComparison(current);
+    }
   }
 
   function runPreview(current) {
@@ -743,12 +769,9 @@
     return panel;
   }
 
-  function renderAlignment(current) {
-    current.apply = current.discardOffset = current.reviewAlignment = null;
+  function alignmentStateLabel(current, running) {
     const status = current.alignment;
-    if (!status) return body.append(el('p', '正在载入对齐状态'));
-    const running = busy(current, 'alignment-auto', 'adjust-apply');
-    const stateLabel = running
+    return running
       ? '重建中'
       : !status.ready
         ? '未分析'
@@ -761,8 +784,16 @@
               : status.reviewed
                 ? '已生效'
                 : '待复核';
+  }
+
+  function renderAlignment(current) {
+    current.apply = current.discardOffset = current.reviewAlignment = current.autoAlign = null;
+    const status = current.alignment;
+    if (!status) return body.append(el('p', '正在载入对齐状态'));
+    const running = busy(current, 'alignment-auto', 'adjust-apply');
+    current.alignmentStateLabel = el('strong', alignmentStateLabel(current, running));
     const referenceLabel = status.ready ? '参考时间 · 双腕曝光中点' : '';
-    body.append(actions(el('strong', stateLabel), el('span', referenceLabel)));
+    body.append(actions(current.alignmentStateLabel, el('span', referenceLabel)));
     if (!status.ready) {
       if (state.nRows > 0) {
         body.append(el('p', '当前会话已有对齐网格，但未通过当前规则校验。若网格由旧版规则生成，请点击「开始自动对齐」重新生成。' +
@@ -842,20 +873,12 @@
         button('下一变化点', () => jumpChange(current, 1), running),
       ),
     );
-    if (current.comparison) {
-      body.append(
-        el(
-          'p',
-          `预览范围：第 ${current.comparison.window_rows[0].row}–${current.comparison.window_rows.at(-1).row} 行。` +
-            '使用主视频区播放按钮连续循环检查，机器人曲线与状态随时间行同步。',
-        ),
-      );
-    }
-    const forcePreview = current.comparison?.can_force && !current.comparison.can_apply;
-    current.apply = button(forcePreview ? '强制应用当前调整' : '应用当前调整', async () => {
+    current.comparisonRange = el('p');
+    body.append(current.comparisonRange);
+    current.apply = button('应用当前调整', async () => {
       const draft = current.preview;
       if (!draft) return;
-      if (forcePreview) {
+      if (current.comparison?.can_force && !current.comparison.can_apply) {
         const reason = requestForceReason('整段对齐覆盖下降超过阈值。强制应用后，新版本仍会标记为质量未达标。');
         if (!reason) return;
         await job(current, '/alignment/adjustments?background=true', {...draft, force: true, force_reason: reason});
@@ -871,11 +894,8 @@
       render();
     });
     body.append(actions(current.discardOffset, current.apply));
-    if (current.comparison) {
-      const details = el('details');
-      details.append(el('summary', '查看前后对比与详细指标'), comparison(current));
-      body.append(details);
-    }
+    current.comparisonDetails = el('details');
+    body.append(current.comparisonDetails);
 
     const revisions = current.revisions?.revisions || [];
     const version = select(
@@ -905,15 +925,12 @@
       }
       await switchVersion('revisions/' + version.value + '/activate');
     }
+    current.autoAlign = button('重新自动对齐', () => job(current, '/workbench/alignment/auto', {}));
     const advanced = el('details');
     advanced.append(
       el('summary', '高级操作'),
       actions(
-        button(
-          '重新自动对齐',
-          () => job(current, '/workbench/alignment/auto', {}),
-          running || !!status.revision || current.offsetDirty,
-        ),
+        current.autoAlign,
         button(
           '刷新状态',
           async () => {
@@ -976,6 +993,7 @@
     current.reviewAlignment = button('完成时间对齐', review);
     body.append(metrics, actions(current.reviewAlignment));
     paintOffset(current);
+    paintOffsetComparison(current);
   }
 
   async function jumpChange(current, direction) {
@@ -1271,7 +1289,7 @@
       button(
         '进入生成数据集',
         () => changeStage('export'),
-        !current.reports.some((entry) => entry.export_eligibility?.method || entry.human_review?.passed),
+        !current.reports.some((entry) => entry?.export_eligibility?.method || entry?.human_review?.passed),
       ),
     );
   }
@@ -1311,10 +1329,12 @@
     );
     if (!data.episodes.length) body.append(el('p', '当前版本没有可生成的 Episode'));
     for (const entry of data.blocked_human_episodes || []) {
+      const eligibility = entry?.export_eligibility;
+      if (!eligibility) continue;
       const details = el('details');
-      const blocker = entry.export_eligibility.blocker;
+      const blocker = eligibility.blocker;
       details.append(el('summary', `人工审核通过 · ${entry.n_samples} 帧 · ${exportBlockers[blocker]}`));
-      const issues = entry.export_diagnostics || entry.export_eligibility.blocking_checks || [];
+      const issues = entry.export_diagnostics || eligibility.blocking_checks || [];
       if (issues.length) details.append(diagnosticList(issues, current));
       details.append(button('查看质量验收', async () => {
         current.filter = 'all';

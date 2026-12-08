@@ -17,6 +17,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -25,6 +26,8 @@ import numpy as np
 from domain.acquisition_time import host_realtime_ns
 
 logger = logging.getLogger(__name__)
+_sdk_lock = threading.Lock()
+_sdk_users: dict[str, int] = {}
 
 # Default install location of the vendor SDK on the collection PC; override
 # with the HWS_SDK_DLL environment variable or the worker's --sdk-dll flag.
@@ -95,23 +98,29 @@ class HwsCapture:
         path = str(dll_path or os.environ.get('HWS_SDK_DLL') or DEFAULT_DLL)
         if not Path(path).is_file():
             raise HwsError(f'HWS SDK DLL not found: {path}')
+        self._sdk_key = os.path.normcase(str(Path(path).resolve()))
         # hwscapture.dll may depend on sibling DLLs next to it.
         self._dll_dir_handle = os.add_dll_directory(str(Path(path).parent))
         self._input: int | None = None
         self._render: int | None = None
         self._callback_ref: VIDEO_CALLBACK | None = None  # keep alive vs GC
         self._started = False
+        self._inited = False
         try:
             self.dll = ctypes.WinDLL(path)
             self._declare()
-            res = self.dll.HWS_Init()
-            if res != HWS_OK:
-                raise HwsError(f'HWS_Init failed: {res}')
+            with _sdk_lock:
+                users = _sdk_users.get(self._sdk_key, 0)
+                if users == 0:
+                    res = self.dll.HWS_Init()
+                    if res != HWS_OK:
+                        raise HwsError(f'HWS_Init failed: {res}')
+                _sdk_users[self._sdk_key] = users + 1
+                self._inited = True
         except BaseException:
             self._dll_dir_handle.close()
             self._dll_dir_handle = None
             raise
-        self._inited = True
 
     # ------------------------------------------------------------------ API
     def _declare(self) -> None:
@@ -206,16 +215,26 @@ class HwsCapture:
         if not self._input or not self._render:
             raise HwsError('HWS_CreateVideoInput/Render failed')
 
+        invalid_frames = 0
+
         def _trampoline(frame_ptr, _user):
+            nonlocal invalid_frames
             arrival_ns = host_realtime_ns()
             try:
-                f = frame_ptr.contents
+                f = frame_ptr.contents if frame_ptr else None
+                if (f is None or f.width <= 0 or f.height <= 0 or not bool(f.data[0])
+                        or f.stride[0] < f.width * 4 or f.stride[0] % 4 != 0):
+                    invalid_frames += 1
+                    if invalid_frames in (1, 10) or invalid_frames % 100 == 0:
+                        logger.warning('HWS device %s dropped %s malformed BGRA frame(s)',
+                                       device_index, invalid_frames)
+                    return
                 # Decimate from SDK metadata first. At 60 -> 30 FPS this avoids
                 # a 2.6 MB BGR copy for every frame that will not be recorded.
                 if (frame_filter is not None and not frame_filter(
                         f.timestamp100ns, f.frameIndex, arrival_ns)):
                     return
-                stride = f.stride[0] if f.stride[0] > 0 else f.width * 4
+                stride = f.stride[0]
                 nbytes = stride * f.height
                 buf = np.frombuffer(
                     ctypes.string_at(ctypes.cast(f.data[0], ctypes.c_void_p),
@@ -274,11 +293,17 @@ class HwsCapture:
                     self.dll.HWS_DestroyPort(port)
             self._input = self._render = None
             self._callback_ref = None
-            if getattr(self, '_inited', False):
-                self.dll.HWS_Shutdown()
-                self._inited = False
+            with _sdk_lock:
+                if self._inited:
+                    self._inited = False
+                    users = _sdk_users[self._sdk_key] - 1
+                    if users:
+                        _sdk_users[self._sdk_key] = users
+                    else:
+                        del _sdk_users[self._sdk_key]
+                        self.dll.HWS_Shutdown()
         finally:
-            if getattr(self, '_dll_dir_handle', None) is not None:
+            if self._dll_dir_handle is not None:
                 self._dll_dir_handle.close()
                 self._dll_dir_handle = None
 

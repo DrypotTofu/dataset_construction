@@ -38,8 +38,10 @@
     const id = job && job.id;
     if (!id) throw new Error('job id missing');
     let entry = entries.get(id);
-    const startedAt = Number(job.started_at);
-    const nextRun = entry?.terminal && job.status === 'running' && startedAt > entry.startedAt;
+    const startedAt = job.started_at == null || job.started_at === '' ? NaN : Number(job.started_at);
+    const hasStartedAt = Number.isFinite(startedAt);
+    const nextRun = entry?.terminal && job.status === 'running' &&
+      (!hasStartedAt || startedAt >= entry.startedAt);
     if (!entry || nextRun) {
       entry = {
         id,
@@ -48,16 +50,17 @@
         kind: meta.kind || (job && job.kind) || 'job',
         status: job.status || 'running',
         terminal: job.status === 'done' || job.status === 'error',
-        startedAt: startedAt || Date.now() / 1000,
+        startedAt: hasStartedAt ? startedAt : Date.now() / 1000,
         elapsedS: job.elapsed_s || null,
         stage: job.stage,
         progress: job.progress,
         out: job.out ?? null,
         exitCode: job.exit_code ?? null,
         alignment: alignmentResult(job),
-        error: job.error ?? null,
+        error: nextRun ? null : (job.error ?? null),
         log: '',
         cancelRequested: false,
+        pollErrors: 0,
         seenAt: Date.now(),
       };
       entries.set(id, entry);
@@ -87,6 +90,7 @@
     polling.add(id);
     try {
       const response = await fetch(endpoint(id, 'status'));
+      if (entries.get(id) !== entry) return;
       if (response.status === 404) {
         entry.pollErrors = (entry.pollErrors || 0) + 1;
         if (entry.pollErrors >= 4) {
@@ -100,6 +104,7 @@
         throw new Error('status ' + response.status);
       } else {
         const status = await response.json();
+        if (entries.get(id) !== entry) return;
         entry.pollErrors = 0;
         entry.label = status.label || entry.label;
         entry.elapsedS = status.elapsed_s;
@@ -122,6 +127,7 @@
         if (entry.terminal) return;
       }
     } catch (error) {
+      if (entries.get(id) !== entry) return;
       entry.pollErrors = (entry.pollErrors || 0) + 1;
       if (entry.pollErrors >= 5) {
         entry.status = 'error';
@@ -132,8 +138,8 @@
       }
     } finally {
       polling.delete(id);
+      schedule(id);
     }
-    schedule(id);
   }
 
   const POLL_DELAY_MS = 700;

@@ -878,8 +878,9 @@ class DatasetWorkbench:
                             and sha256_json(previous['checks']) == sha256_json(report['checks'])):
                         reports[index] = previous
             with publish_job_output():
-                self.files.state.write('quality', {'key': self.source_key, 'reports': reports},
-                                       event={'key': self.source_key}, reviewed=True)
+                self.files.state.write(
+                    'quality', {'key': self.source_key, 'source': self.source, 'reports': reports},
+                    event={'key': self.source_key}, reviewed=True)
         return self._with_human_reviews(reports)
 
     def decide(self, episode_id: str, key: str, decision: str,
@@ -1005,11 +1006,16 @@ class DatasetWorkbench:
         return result
 
     def exporter(self, episodes) -> DatasetExporter:
+        if not any(episode.samples for episode in episodes):
+            raise ValueError('export requires at least one episode sample')
         sizes = dict(self.image_sizes)
         roots = {stream.id: self.session / stream.path for stream in self.cameras}
         for stream, root in roots.items():
             if stream not in sizes:
-                sizes[stream] = self.files.image_size(
-                    root / episodes[0].samples[0].frames[stream].filename)
+                frame = next((sample.frames[stream] for episode in episodes
+                              for sample in episode.samples if stream in sample.frames), None)
+                if frame is None:
+                    raise ValueError(f'no episode sample contains a frame for stream {stream!r}')
+                sizes[stream] = self.files.image_size(root / frame.filename)
         return self.files.create_exporter(replace(self.export_profile, image_sizes=sizes),
                                frame_roots=roots)

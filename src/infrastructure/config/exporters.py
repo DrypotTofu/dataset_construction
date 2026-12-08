@@ -50,8 +50,11 @@ def list_export_schemes() -> list[ExportScheme]:
 
 
 def resolve_export_schemes(ids: Iterable[str]) -> list[ExportScheme]:
-    registry = {scheme.id: scheme for scheme in list_export_schemes()}
+    registry = {scheme.id.casefold(): scheme for scheme in list_export_schemes()}
+    requested = {}
+    for scheme_id in ids:
+        requested.setdefault(scheme_id.casefold(), scheme_id)
     try:
-        return [registry[key] for key in dict.fromkeys(ids)]
+        return [registry[key] for key in requested]
     except KeyError as exc:
-        raise ValueError(f'未知导出方案: {exc.args[0]}') from exc
+        raise ValueError(f'未知导出方案: {requested[exc.args[0]]}') from exc

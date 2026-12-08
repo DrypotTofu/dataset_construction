@@ -175,9 +175,11 @@ def main() -> int:
 
     try:
         session.start()
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         stop_event.set()
-        logger.error('Acquisition did not start: %s', exc)
+        if signal_ is not None:
+            signal_.join(timeout_s=1.0)
+        logger.error('Acquisition did not start: %s', str(exc) or type(exc).__name__)
         if (session.session_dir / 'session.json').is_file():
             print(f'Session stopped. Data saved to: {session.session_dir}', flush=True)
             return report_capture_audit(session.session_dir) or 1
@@ -221,6 +223,13 @@ def main() -> int:
         stop_event.set()
         try:
             session.stop(timeout=30.0)
+        except KeyboardInterrupt as exc:
+            stop_error = stop_error or exc
+            logger.warning('Acquisition shutdown interrupted; retrying cleanup')
+            try:
+                session.stop(timeout=30.0)
+            except (Exception, KeyboardInterrupt):
+                logger.exception('Acquisition shutdown retry failed')
         except Exception as exc:
             stop_error = stop_error or exc
             logger.exception('Acquisition shutdown failed')

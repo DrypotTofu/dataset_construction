@@ -23,6 +23,7 @@ import argparse
 import csv
 import logging
 import math
+import shutil
 import tempfile
 from pathlib import Path
 from uuid import uuid4
@@ -243,8 +244,8 @@ def aligned_session_videos(session: Path, codec: str, timestamp_overlay: bool) -
     bounds = TimeRange(timestamps[0], timestamps[-1] + step)
     ranges = EpisodeBuilder.retained_ranges(bounds, document) if document else [bounds]
     out = session / 'previews'
-    with tempfile.TemporaryDirectory(prefix='.previews-', dir=session) as directory:
-        stage = Path(directory)
+    stage = Path(tempfile.mkdtemp(prefix='.previews-', dir=session))
+    try:
         for number, interval in enumerate(ranges, start=1):
             selected = [row for t, row in zip(timestamps, grid)
                         if interval.start_ns <= t < interval.end_ns]
@@ -300,6 +301,9 @@ def aligned_session_videos(session: Path, codec: str, timestamp_overlay: bool) -
                                        generation, exc_info=True)
                     raise
                 logger.info('Published %d previews in %s', len(files), generation)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 if __name__ == '__main__':

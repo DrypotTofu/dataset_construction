@@ -56,13 +56,28 @@ def atomic_binary_writer(path: str | Path) -> Iterator[BinaryIO]:
     """Stream a file to a temporary sibling and publish it on success."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f'.{p.name}.', suffix='.tmp',
-                                    dir=str(p.parent))
-    tmp = Path(tmp_name)
+    if os.name == 'nt':
+        fd, tmp_name = tempfile.mkstemp(prefix=f'.{p.name}.', suffix='.tmp',
+                                        dir=str(p.parent))
+        tmp = Path(tmp_name)
+    else:
+        tmp = p.with_name(f'.{p.name}.{uuid4().hex}.tmp')
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
         with os.fdopen(fd, 'wb') as fh:
+            if os.name != 'nt':
+                # Let the kernel apply the umask. Keep the temporary file
+                # private while it contains an incomplete write.
+                default_mode = stat.S_IMODE(os.fstat(fh.fileno()).st_mode)
+                os.fchmod(fh.fileno(), 0o600)
             yield fh
             fh.flush()
+            if os.name != 'nt':
+                try:
+                    mode = stat.S_IMODE(p.stat().st_mode)
+                except FileNotFoundError:
+                    mode = default_mode
+                os.fchmod(fh.fileno(), mode)
             os.fsync(fh.fileno())
         _replace_with_retry(tmp, p)
         _fsync_dir(p.parent)

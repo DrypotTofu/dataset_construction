@@ -13,7 +13,9 @@ def write_export_report(path: Path, report: dict):
         stored['policy_defaults'] = common
         stored['policy_reports'] = [{key: value for key, value in policy.items() if key not in common}
                                     for policy in policies]
-    if stored['episode_ids'] == [entry['episode_id'] for entry in stored['episode_acceptance']]:
+    acceptance = stored.get('episode_acceptance')
+    if acceptance is not None and stored.get('episode_ids') == [
+            entry['episode_id'] for entry in acceptance]:
         del stored['episode_ids']
     atomic_write_json(path, stored, compact=True)
 

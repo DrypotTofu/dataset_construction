@@ -5,6 +5,8 @@ import os
 from hashlib import sha256
 from pathlib import Path
 
+from domain.paths import path_component
+
 
 _SOURCE_DIR = Path(__file__).resolve().parent.parent
 WORKSPACE_ROOT_ENV = 'DATACOLLECTION_WORKSPACE_ROOT'
@@ -65,8 +67,8 @@ def preview_cache_dir(root: Path) -> Path:
 
 
 def job_state_dir(root: Path | None, namespace: str) -> Path:
-    return data_dir('state', 'jobs', data_root_key(root), namespace)
+    return data_dir('state', 'jobs', data_root_key(root), path_component(namespace))
 
 
 def job_log_dir(root: Path | None, namespace: str) -> Path:
-    return log_dir('jobs', data_root_key(root), namespace)
+    return log_dir('jobs', data_root_key(root), path_component(namespace))

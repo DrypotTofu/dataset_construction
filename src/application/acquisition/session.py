@@ -84,6 +84,7 @@ class AcquisitionSession:
         self._main_sources_lock = threading.Lock()
         self._started_at_ns: int | None = None
         self._stopped_at_ns: int | None = None
+        self._shutdown_metadata_saved = False
         self._recording_started_at_ns: int | None = None
         self._recording_stopped_at_ns: int | None = None
         self._samples_written: dict[str, int] = {}
@@ -266,6 +267,10 @@ class AcquisitionSession:
                     raise TimeoutError('main-thread sources did not stop; the writer is still active')
             if self._stopped_at_ns is None:
                 self._stop_and_flush(timeout)
+            if not self._shutdown_metadata_saved:
+                self.save_session_metadata()
+                self._shutdown_metadata_saved = True
+                logger.info('Session %s stopped. Data: %s', self.session_name, self.session_dir)
         finally:
             self._shutdown_lock.release()
 
@@ -303,11 +308,10 @@ class AcquisitionSession:
         # Writers are closed by the writer thread itself to avoid races.
 
         self._stopped_at_ns = self.clock.now_ns()
-        self.save_session_metadata()
-        logger.info('Session %s stopped. Data: %s', self.session_name, self.session_dir)
 
     def _writer_loop(self) -> None:
         """Consume the shared queue and dispatch samples to writers."""
+        write_failures: dict[str, int] = {}
         try:
             while not self._stop_event.is_set() or not self._shared_queue.empty():
                 try:
@@ -317,7 +321,16 @@ class AcquisitionSession:
 
                 writer = self._writers.get(sample.source_name)
                 if writer is not None and hasattr(writer, 'write'):
-                    writer.write(sample)
+                    try:
+                        writer.write(sample)
+                    except Exception:
+                        self._writer_failed = True
+                        failures = write_failures.get(sample.source_name, 0) + 1
+                        write_failures[sample.source_name] = failures
+                        if failures in (1, 10) or failures % 100 == 0:
+                            logger.exception('Could not write sample from %s (%d write failures)',
+                                             sample.source_name, failures)
+                        continue
                     with self._lock:
                         self._samples_written[sample.source_name] = self._samples_written.get(sample.source_name, 0) + 1
                 else:

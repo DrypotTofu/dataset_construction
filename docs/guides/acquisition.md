@@ -24,6 +24,7 @@ session/
 ## SDK 与现场检查
 
 - HWS 运行库默认使用 `D:/ProgramFiles/HWS_Capture_SDK_v6.0.0/binX64/hwscapture.dll`。可设置 `HWS_SDK_DLL`，或在流中填写 `sdk_dll`。
+- 同一进程中使用同一 HWS DLL 的采集实例共享 SDK 生命周期。回调会丢弃尺寸、首平面指针或 BGRA 行跨度无效的帧，并在第 1、10 次及每 100 次丢帧时记录警告。
 - MVS 从安装目录的 `Development/Samples/Python/MvImport` 加载厂商绑定。自定义安装路径请设置 `DATACOLLECTION_MVS_PYTHON` 或流的 `sdk_path`。程序会自动预载安装目录或 `Common Files/MVS/Runtime` 下与 Python 位数一致的 `MvCameraControl.dll`；自定义运行库目录可设置 `DATACOLLECTION_MVS_RUNTIME`。腕机需可由 SDK 独占打开。若返回 `0x80000203`，先在 MVS Client 或相机当前控制端释放控制，再运行预览和自检。
 - 生产配置使用腕机原有的 GigE 包间隔。单机试验缩短包间隔可达到约 34 fps，但四路联采时出现较多曝光事件丢失。可选的 `packet_delay_ticks` 只供有专门链路测试结果的配置使用，正常停止时恢复相机原值。
 - TwinCAT 需要 `pyads`、Beckhoff ADS 运行库、PLC 路由和配置中的符号。HWS、MVS 和 ADS 仅在调用相应硬件功能时加载。
@@ -37,6 +38,8 @@ session/
 ## 采后完整度审查
 
 手动、定时和 Web 录制停止并落盘后，自动审查录制时间轴中间 95%（首尾各去 2.5%）。录制起止以设备就绪和开始停止为准；没有这些标记的历史会话使用各流首尾时间戳的中位数。相机间隔达到配置周期的 1.8 倍报单帧告警，达到 2.8 倍报连续缺帧错误；机器人间隔超过实际中位周期的 5 倍与 50 ms 中的较大值，或核心数值为空或非有限时报错。审查还检查流的起止覆盖、空流及缺失或零字节图像，不解码图像。
+
+跨越审查窗口边界的采样间隔只计算窗口内的部分。
 
 审查结果写入 `session.json` 的 `capture_audit` 字段。失败时退出码为 `2`，原始数据保留；Web 的录制窗和工作台显示诊断，会话列表标出采审异常。对历史会话可用 `datacollection session audit --session <dir>` 补查；添加 `--no-write` 只查看，添加 `--json` 输出结构化结果。
 

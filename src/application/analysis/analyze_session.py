@@ -239,8 +239,13 @@ def analyze_cross_modal(
 
     cam_ranges = {}
     for arm, df in cameras.items():
-        cam_start = df['timestamp_ns'].min()
-        cam_stop = df['timestamp_ns'].max()
+        if df is None or df.empty or 'timestamp_ns' not in df.columns:
+            continue
+        timestamps = pd.to_numeric(df['timestamp_ns'], errors='coerce')
+        cam_start, cam_stop = timestamps.min(), timestamps.max()
+        if (pd.isna(cam_start) or pd.isna(cam_stop)
+                or not (np.isfinite(cam_start) and np.isfinite(cam_stop))):
+            continue
         cam_ranges[arm] = (cam_start, cam_stop)
         print(f'  {arm}: {cam_start:.0f} ~ {cam_stop:.0f} ns, 持续 {(cam_stop - cam_start) / 1e9:.3f} s')
 
@@ -261,9 +266,9 @@ def analyze_cross_modal(
     if make_plots:
         # Gantt-like timeline
         plt.figure(figsize=(12, 4))
-        labels = ['TwinCAT'] + list(cameras.keys())
-        starts = [robot_start] + [cam_ranges[a][0] for a in cameras.keys()]
-        stops = [robot_stop] + [cam_ranges[a][1] for a in cameras.keys()]
+        labels = ['TwinCAT', *cam_ranges]
+        starts = [robot_start] + [start for start, _ in cam_ranges.values()]
+        stops = [robot_stop] + [stop for _, stop in cam_ranges.values()]
         t0 = min(starts)
 
         for i, (label, start, stop) in enumerate(zip(labels, starts, stops)):

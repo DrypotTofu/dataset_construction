@@ -165,8 +165,11 @@ class FrameCallback:
             )
         except queue.Full:
             self.dropped_count += 1
-            logger.warning('Writer queue full, dropping frame %d', frame_idx)
-        self.kept_count += 1
+            if self.dropped_count in (1, 10) or self.dropped_count % 100 == 0:
+                logger.warning('Writer queue full, dropping SDK frame %d (%d dropped total)',
+                               sdk_frame_index, self.dropped_count)
+        else:
+            self.kept_count += 1
 
 class CaptureOpeningCancelled(Exception):
     """Capture was stopped before the device opened."""

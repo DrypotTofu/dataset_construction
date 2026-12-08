@@ -14,7 +14,7 @@ python -m pip install -e . --no-deps
 
 ## 录制和处理
 
-Windows 上双击 [start_web_platform.bat](start_web_platform.bat)。启动器优先使用 `SurgDataColl`，在 Web 服务就绪后打开浏览器。默认端口为 8765；若被旧版本服务占用，启动器会提示并改用下一可用端口。可通过 `DATACOLLECTION_PYTHON` 指定解释器。更新或退出前，在 Web 面板停止正在进行的录制，再按 Ctrl+C 结束服务。
+Windows 上双击 [start_web_platform.bat](start_web_platform.bat)。启动器优先使用 `SurgDataColl`，在 Web 服务就绪后打开浏览器。默认端口为 8765，已有同版本服务时会打开该服务。若端口被旧版本服务占用，启动器会提示并改用下一可用端口。可通过 `DATACOLLECTION_PYTHON` 指定解释器。更新或退出前，在 Web 面板停止正在进行的录制，再按 Ctrl+C 结束服务。
 
 ```bash
 python -m interfaces.web.app --host 127.0.0.1 --port 8765

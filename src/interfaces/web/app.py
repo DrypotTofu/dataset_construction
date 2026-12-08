@@ -4,7 +4,7 @@ Endpoints
 ---------
 GET  /api/sessions                        list sessions
 GET  /api/sessions/{name}                 session info (rows, cameras, annotations)
-GET  /api/sessions/{name}/alignment       motion-curve data (?stride=)
+GET  /api/sessions/{name}/alignment       motion-curve data (also /motion)
 GET  /api/sessions/{name}/frames/{cam}/{row}?max_width=   JPEG preview frame
 POST /api/sessions/{name}/frames/batch-bin    binary JPEGs for prefetch windows
 GET  /                                    static frontend (index.html)
@@ -16,12 +16,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 import yaml
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
@@ -79,6 +81,7 @@ DEFAULT_PORT = 8765
 # Acquisition YAML files are discovered on every panel load so newly added
 # configs appear without editing or restarting the Web application.
 ACQ_CONFIG_DIR = config_path('acquisition')
+LOCAL_ORIGIN_PATTERN = r'^https?://(127\.0\.0\.1|localhost)(:\d+)?$'
 WEB_LAUNCHER = REPO_ROOT / 'start_web_platform.bat'
 ACQ_STOP_DIR = data_dir('state', 'acquisition')
 
@@ -144,6 +147,10 @@ class BatchIn(BaseModel):
         if len(v) > 512:
             raise ValueError('rows: at most 512 per request')
         return v
+
+
+class ConfirmIn(BaseModel):
+    confirm: bool = Field(default=False, strict=True)
 
 
 class RootIn(BaseModel):
@@ -219,12 +226,9 @@ def create_app(index: SessionIndex | None = None,
         settings.sessions_root = str(index.root)
     frames = FrameService(index)
     app = FastAPI(title='datacollection Web Platform', version='0.1.0')
-    # Same-origin app (page + API both served from 127.0.0.1:<port>) — CORS is
-    # not needed for the app itself; restrict to local origins instead of '*'.
     app.add_middleware(
-        CORSMiddleware, allow_origins=[
-            'http://127.0.0.1:8765', 'http://localhost:8765',
-        ], allow_methods=['*'], allow_headers=['*'])
+        CORSMiddleware, allow_origin_regex=LOCAL_ORIGIN_PATTERN,
+        allow_methods=['*'], allow_headers=['*'])
 
     # ------------------------------------------------------------- sessions
     @app.get('/api/sessions')
@@ -357,11 +361,11 @@ def create_app(index: SessionIndex | None = None,
         """Preview-cache usage per session (stale = session no longer exists)."""
         return scan_cache(index)
 
-    @app.post('/api/settings/cache/clean')
-    def cache_clean(body: dict):
+    @app.post('/api/settings/cache/clean', dependencies=[Depends(_require_same_origin)])
+    def cache_clean(body: ConfirmIn):
         """Delete cached previews of sessions that are gone (confirm=True)."""
         try:
-            return clean_cache(index, bool(body.get('confirm')))
+            return clean_cache(index, body.confirm)
         except ValueError as e:
             raise HTTPException(422, {'error': str(e)})
 
@@ -502,7 +506,7 @@ def create_app(index: SessionIndex | None = None,
         except OSError as e:
             raise HTTPException(500, {'error': f'启动采集进程失败: {e}'})
 
-    @app.post('/api/acquisition/stop')
+    @app.post('/api/acquisition/stop', dependencies=[Depends(_require_same_origin)])
     def acq_stop():
         job = _acquisition.current()
         if job is None or not job.is_running:
@@ -510,7 +514,7 @@ def create_app(index: SessionIndex | None = None,
         result = job.request_stop()
         return {**result, 'status': _acquisition.status()}
 
-    @app.post('/api/acquisition/kill')
+    @app.post('/api/acquisition/kill', dependencies=[Depends(_require_same_origin)])
     def acq_kill():
         """Emergency: not a graceful stop (data tail may be incomplete)."""
         job = _acquisition.current()
@@ -542,7 +546,9 @@ def create_app(index: SessionIndex | None = None,
 
     # ------------------------------------------------------------ alignment
     @app.get('/api/sessions/{name}/alignment')
-    def alignment(name: str, stride: int | None = None, points: int = 2000):
+    @app.get('/api/sessions/{name}/motion')
+    def alignment(name: str, stride: int | None = None,
+                  points: int = Query(default=2000, ge=2, le=20000)):
         try:
             return index.motion(name, stride, points)
         except (SessionNotFound, NoAlignment) as e:
@@ -598,7 +604,7 @@ def create_app(index: SessionIndex | None = None,
         except ValueError as e:
             raise HTTPException(422, {'error': str(e)})
 
-    @app.post('/api/sessions/{name}/delete')
+    @app.post('/api/sessions/{name}/delete', dependencies=[Depends(_require_same_origin)])
     def session_delete(name: str, mode: str = 'trash', confirm: bool = False):
         """Delete a session. Default mode=trash (recoverable, same-volume move);
         mode=permanent frees the space immediately and cannot be undone."""
@@ -633,10 +639,10 @@ def create_app(index: SessionIndex | None = None,
         except OSError as e:
             raise HTTPException(500, {'error': f'恢复失败: {e}'})
 
-    @app.post('/api/trash/empty')
-    def trash_empty(body: dict):
+    @app.post('/api/trash/empty', dependencies=[Depends(_require_same_origin)])
+    def trash_empty(body: ConfirmIn):
         try:
-            return empty_trash(index, bool(body.get('confirm')))
+            return empty_trash(index, body.confirm)
         except ValueError as e:
             raise HTTPException(422, {'error': str(e)})
 
@@ -839,6 +845,32 @@ def _write_acquisition_base_dir(base_dir: str, sync: bool) -> dict:
             'failed': failed, 'acquisition': _acquisition_info()}
 
 
+def _require_same_origin(request: Request) -> None:
+    """Require browser mutations to come from this loopback origin."""
+    fetch_site = request.headers.get('sec-fetch-site')
+    if fetch_site is not None and fetch_site not in {'same-origin', 'none'}:
+        raise HTTPException(403, '仅允许本机同源请求')
+
+    origin = request.headers.get('origin')
+    if origin is None:
+        return
+    if not re.fullmatch(LOCAL_ORIGIN_PATTERN, origin):
+        raise HTTPException(403, '仅允许本机同源请求')
+
+    source = urlsplit(origin)
+    target = request.url
+    try:
+        source_port, target_port = source.port, target.port
+    except ValueError as exc:
+        raise HTTPException(403, '仅允许本机同源请求') from exc
+    default_port = 443 if source.scheme == 'https' else 80
+    if (source.scheme != target.scheme
+            or source.hostname != target.hostname
+            or (source_port if source_port is not None else default_port)
+            != (target_port if target_port is not None else default_port)):
+        raise HTTPException(403, '仅允许本机同源请求')
+
+
 def _client_is_local(request: Request) -> bool:
     """Guard for the endpoint that opens OS windows (see /api/fs/reveal).
 
@@ -847,7 +879,7 @@ def _client_is_local(request: Request) -> bool:
     """
     import ipaddress
     host = request.client.host if request.client else ''
-    if host in ('', 'testclient'):
+    if host == 'testclient':
         return True
     try:
         ip = ipaddress.ip_address(host)

@@ -21,6 +21,7 @@ from infrastructure.version import detect_code_version
 
 HOST = '127.0.0.1'
 PORT_ATTEMPTS = 10
+MAX_CONFIG_RESPONSE_BYTES = 2 * 1024 * 1024
 logger = logging.getLogger(__name__)
 
 
@@ -31,7 +32,15 @@ def _running_here(port: int, code_version: str) -> tuple[str, dict] | None:
             response = conn.getresponse()
             if response.status != 200:
                 return None
-            info = json.loads(response.read(65536))
+            body = bytearray()
+            while True:
+                chunk = response.read(min(65536, MAX_CONFIG_RESPONSE_BYTES + 1 - len(body)))
+                if not chunk:
+                    break
+                body.extend(chunk)
+                if len(body) > MAX_CONFIG_RESPONSE_BYTES:
+                    return None
+            info = json.loads(body)
         except (OSError, HTTPException, ValueError):
             return None
     if not isinstance(info, dict):

@@ -30,10 +30,11 @@ body { margin: 0; font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
 }
 @media (max-width: 880px) {
   .workspace-panel[data-panel="video"].is-pinned #views { --pinned-camera-height: 10vh; }
+  .workspace-panel[data-panel="video"].is-pinned #views[data-visible-count="1"] { --pinned-camera-height: 28vh; }
   .workspace-panel[data-panel="video"].is-pinned #views[data-visible-count="2"] { --pinned-camera-height: 20vh; }
 }
 [hidden] { display: none !important; }
-#transport { position: sticky; bottom: 0; z-index: 10; background: #1a1d21;
+#transport { position: sticky; bottom: 0; z-index: 14; background: #1a1d21;
              padding: 6px 0; margin-top: 8px; }
 #dataset-workbench { margin-top: 10px; padding: 12px; background: #20242a;
                      border: 1px solid #343d49; border-radius: 6px;
@@ -83,7 +84,6 @@ body { margin: 0; font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
 button.workbench-interval, span.workbench-interval { position: absolute; inset-block: 3px; box-sizing: border-box;
   white-space: nowrap !important; overflow: hidden; text-overflow: ellipsis; padding: 0 9px; min-width: 0;
   border: 1px solid #66809b; color: #e7f1fe; border-radius: 3px; touch-action: none; text-align: left; }
-button.workbench-interval.locked { background: #303945; cursor: default; }
 .workbench-interval.trim { background: #2f485d; cursor: pointer; }
 .workbench-interval.episode { background: #1d544e; }
 .workbench-interval.segment { background: #4d3d71; cursor: pointer; }
@@ -95,16 +95,15 @@ button.workbench-interval.locked { background: #303945; cursor: default; }
   cursor: grab;
 }
 .workbench-interval.exclude { background: repeating-linear-gradient(135deg,#622e37 0px 5px,#51252d 5px 10px); cursor: pointer; }
-.workbench-line.editable button.workbench-interval.segment,
-.workbench-line.editable button.workbench-interval.exclude { cursor: grab; }
-.workbench-line.editable button.workbench-interval.segment:active,
-.workbench-line.editable button.workbench-interval.exclude:active { cursor: grabbing; }
-.workbench-line.editable button.workbench-interval.segment::before,
-.workbench-line.editable button.workbench-interval.segment::after,
-.workbench-line.editable button.workbench-interval.exclude::before,
-.workbench-line.editable button.workbench-interval.exclude::after,
-.workbench-line.editable-range button.workbench-interval.trim::before,
-.workbench-line.editable-range button.workbench-interval.trim::after {
+.workbench-interval.locked { background: #303945; cursor: default; }
+.workbench-interval.locked::before,
+.workbench-interval.locked::after { content: none; display: none; }
+.workbench-line.editable button.workbench-interval:is(.segment, .exclude):not(.locked) { cursor: grab; }
+.workbench-line.editable button.workbench-interval:is(.segment, .exclude):not(.locked):active { cursor: grabbing; }
+.workbench-line.editable button.workbench-interval:is(.segment, .exclude):not(.locked)::before,
+.workbench-line.editable button.workbench-interval:is(.segment, .exclude):not(.locked)::after,
+.workbench-line.editable-range button.workbench-interval.trim:not(.locked)::before,
+.workbench-line.editable-range button.workbench-interval.trim:not(.locked)::after {
   content: ''; position: absolute; top: 0; bottom: 0; width: 7px; cursor: ew-resize;
 }
 .workbench-line.editable button.workbench-interval::before,
@@ -267,8 +266,8 @@ button.workbench-interval.locked { background: #303945; cursor: default; }
                     font: 10px Consolas, monospace; pointer-events: none;
                     transform: translateX(-50%); white-space: nowrap; }
 #timeline-tooltip[hidden] { display: none; }
-#slider { position: absolute; z-index: 5; left: 48px; right: 2px; top: 18px;
-          width: calc(100% - 50px); height: 50px; margin: 0; opacity: 0;
+#slider { position: absolute; z-index: 5; left: 50px; top: 18px;
+          width: calc(100% - 54px); height: 50px; margin: 0; opacity: 0;
           cursor: ew-resize; touch-action: none; }
 #timeline:has(#slider:focus-visible) #track-shell { outline: 2px solid #ffd479; outline-offset: -2px; }
 #timeline.no-data #track-shell { opacity: .45; }

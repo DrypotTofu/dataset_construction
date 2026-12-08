@@ -1,6 +1,7 @@
 """Exposure association and phase arithmetic for GigE Action Command capture."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np

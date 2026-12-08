@@ -17,7 +17,7 @@ def _read_current_revision(session: Path) -> int | None:
         return None
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
         return None

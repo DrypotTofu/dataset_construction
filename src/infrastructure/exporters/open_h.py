@@ -12,12 +12,23 @@ import math
 from pathlib import Path
 from typing import Any
 
+from PIL import Image, UnidentifiedImageError
+
 from application.export.base import DatasetExporter, ExportPlan
 from domain.episode_ir import EpisodeIR
 from infrastructure.persistence.atomic_io import atomic_text_writer
 from infrastructure.video.quality import inspect_frame
 
 SCHEMA_VERSION = 0.1
+
+
+def _frame_size(path: Path) -> tuple[int, int]:
+    try:
+        with Image.open(path) as image:
+            return image.height, image.width
+    except UnidentifiedImageError:
+        size, _ = inspect_frame(path, metrics=False)
+        return size
 
 
 def _json_values(values) -> list[float | None]:
@@ -37,7 +48,7 @@ class OpenHExporter(DatasetExporter):
             for stream_id in sample.frames:
                 path = self._frame_path(episode, sample, stream_id)
                 if (stream_id, path) not in checked:
-                    size, _ = inspect_frame(path, metrics=False)
+                    size = _frame_size(path)
                     expected = sizes.setdefault(stream_id, size)
                     if size != tuple(expected):
                         raise ValueError(f'{path}: frame size {size} != {expected}')
